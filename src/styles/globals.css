@@ -4,3 +4,60 @@
   --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif,
     "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";
 }
+
+/* QUILL EDITOR STYLING */
+
+.ql-toolbar {
+  background: #1F232B;
+  border: 1px solid #3b4252 !important;
+  border-top-left-radius: 12px;
+  border-top-right-radius: 12px;
+}
+
+.ql-container {
+  background: #1F232B;
+  border: 1px solid #3b4252 !important;
+  border-bottom-left-radius: 12px;
+  border-bottom-right-radius: 12px;
+  min-height: 250px;
+  color: white;
+}
+
+.ql-editor {
+  color: white;
+  font-size: 18px;
+}
+
+.ql-snow .ql-stroke {
+  stroke: white !important;
+}
+
+.ql-snow .ql-fill {
+  fill: white !important;
+}
+
+.ql-picker {
+  color: white !important;
+}
+.ql-picker-options {
+  background: #1F232B !important;
+  border: 1px solid #3b4252 !important;
+  color: white !important;
+}
+
+.ql-picker-item {
+  color: white !important;
+}
+
+.ql-picker-item:hover {
+  background: #2C3440 !important;
+}
+/* Hide scrollbar */
+.scrollbar-hide::-webkit-scrollbar {
+  display: none;
+}
+
+.scrollbar-hide {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}

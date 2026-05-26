@@ -1,4 +1,5 @@
-import "~/styles/globals.css";
+import "../styles/globals.css";
+import "react-quill-new/dist/quill.snow.css";
 
 import { type Metadata } from "next";
 import { Geist } from "next/font/google";
