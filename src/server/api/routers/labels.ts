@@ -1,7 +1,12 @@
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 
-import { createTRPCRouter, publicProcedure } from "~/server/api/trpc";
+import {
+  boardMemberProcedure,
+  createTRPCRouter,
+  protectedProcedure,
+  requireBoardMember,
+} from "~/server/api/trpc";
 
 const mapLabel = (label: {
   id: string;
@@ -16,7 +21,7 @@ const mapLabel = (label: {
 });
 
 export const labelsRouter = createTRPCRouter({
-  byBoard: publicProcedure
+  byBoard: boardMemberProcedure
     .input(z.object({ boardId: z.string().min(1) }))
     .query(async ({ ctx, input }) => {
       const labels = await ctx.prisma.label.findMany({
@@ -27,7 +32,7 @@ export const labelsRouter = createTRPCRouter({
       return labels.map(mapLabel);
     }),
 
-  getById: publicProcedure
+  getById: protectedProcedure
     .input(z.object({ id: z.string().min(1) }))
     .query(async ({ ctx, input }) => {
       const label = await ctx.prisma.label.findUnique({
@@ -41,10 +46,12 @@ export const labelsRouter = createTRPCRouter({
         });
       }
 
+      await requireBoardMember(ctx, label.boardId);
+
       return mapLabel(label);
     }),
 
-  create: publicProcedure
+  create: boardMemberProcedure
     .input(
       z.object({
         boardId: z.string().min(1),
@@ -64,7 +71,7 @@ export const labelsRouter = createTRPCRouter({
       return mapLabel(label);
     }),
 
-  update: publicProcedure
+  update: protectedProcedure
     .input(
       z
         .object({
@@ -79,6 +86,20 @@ export const labelsRouter = createTRPCRouter({
         )
     )
     .mutation(async ({ ctx, input }) => {
+      const existingLabel = await ctx.prisma.label.findUnique({
+        where: { id: input.id },
+        select: { boardId: true },
+      });
+
+      if (!existingLabel) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Label not found",
+        });
+      }
+
+      await requireBoardMember(ctx, existingLabel.boardId);
+
       const label = await ctx.prisma.label.update({
         where: { id: input.id },
         data: {
@@ -90,9 +111,23 @@ export const labelsRouter = createTRPCRouter({
       return mapLabel(label);
     }),
 
-  delete: publicProcedure
+  delete: protectedProcedure
     .input(z.object({ id: z.string().min(1) }))
     .mutation(async ({ ctx, input }) => {
+      const existingLabel = await ctx.prisma.label.findUnique({
+        where: { id: input.id },
+        select: { boardId: true },
+      });
+
+      if (!existingLabel) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Label not found",
+        });
+      }
+
+      await requireBoardMember(ctx, existingLabel.boardId);
+
       await ctx.prisma.label.delete({
         where: { id: input.id },
       });

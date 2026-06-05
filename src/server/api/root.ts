@@ -7,6 +7,7 @@ import { listsRouter } from "~/server/api/routers/lists";
 import { usersRouter } from "~/server/api/routers/users";
 import { notificationsRouter } from "~/server/api/routers/notifications";
 import { integrationsRouter } from "~/server/api/routers/integrations";
+import { workspacesRouter } from "~/server/api/routers/workspaces";
 
 export const appRouter = createTRPCRouter({
   boards: boardsRouter,
@@ -17,6 +18,7 @@ export const appRouter = createTRPCRouter({
   users: usersRouter,
   notifications: notificationsRouter,
   integrations: integrationsRouter,
+  workspaces: workspacesRouter,
   hello: createTRPCRouter({
     greeting: publicProcedure.query(() => {
       return {

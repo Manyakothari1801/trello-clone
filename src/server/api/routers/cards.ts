@@ -2,7 +2,11 @@ import { TRPCError } from "@trpc/server";
 import { Prisma } from "@prisma/client";
 import { z } from "zod";
 
-import { createTRPCRouter, publicProcedure } from "~/server/api/trpc";
+import {
+  createTRPCRouter,
+  protectedProcedure,
+  requireBoardMember,
+} from "~/server/api/trpc";
 
 const mapCard = (card: {
   id: string;
@@ -65,12 +69,13 @@ const mapCard = (card: {
 });
 
 export const cardsRouter = createTRPCRouter({
-  getById: publicProcedure
+  getById: protectedProcedure
     .input(z.object({ id: z.string().min(1) }))
     .query(async ({ ctx, input }) => {
       const card = await ctx.prisma.card.findUnique({
         where: { id: input.id },
         include: {
+          list: { select: { boardId: true } },
           label: true,
           assignee: true,
           comments: { orderBy: { createdAt: "asc" } },
@@ -84,10 +89,12 @@ export const cardsRouter = createTRPCRouter({
         });
       }
 
+      await requireBoardMember(ctx, card.list.boardId);
+
       return mapCard(card);
     }),
 
-  create: publicProcedure
+  create: protectedProcedure
     .input(
       z.object({
         title: z.string().trim().min(1),
@@ -99,6 +106,20 @@ export const cardsRouter = createTRPCRouter({
       })
     )
     .mutation(async ({ ctx, input }) => {
+      const list = await ctx.prisma.list.findUnique({
+        where: { id: input.listId },
+        select: { boardId: true },
+      });
+
+      if (!list) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "List not found",
+        });
+      }
+
+      await requireBoardMember(ctx, list.boardId);
+
       const maxPosition = await ctx.prisma.card.findFirst({
         where: { listId: input.listId },
         orderBy: { position: "desc" },
@@ -120,7 +141,7 @@ export const cardsRouter = createTRPCRouter({
       return mapCard(card);
     }),
 
-  update: publicProcedure
+  update: protectedProcedure
     .input(
       z
         .object({
@@ -140,6 +161,22 @@ export const cardsRouter = createTRPCRouter({
         )
     )
     .mutation(async ({ ctx, input }) => {
+      const existingCard = await ctx.prisma.card.findUnique({
+        where: { id: input.id },
+        select: {
+          list: { select: { boardId: true } },
+        },
+      });
+
+      if (!existingCard) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Card not found",
+        });
+      }
+
+      await requireBoardMember(ctx, existingCard.list.boardId);
+
       const data: Prisma.CardUncheckedUpdateInput = {};
 
       if (input.title !== undefined) data.title = input.title;
@@ -165,9 +202,25 @@ export const cardsRouter = createTRPCRouter({
       return mapCard(card);
     }),
 
-  delete: publicProcedure
+  delete: protectedProcedure
     .input(z.object({ id: z.string().min(1) }))
     .mutation(async ({ ctx, input }) => {
+      const existingCard = await ctx.prisma.card.findUnique({
+        where: { id: input.id },
+        select: {
+          list: { select: { boardId: true } },
+        },
+      });
+
+      if (!existingCard) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Card not found",
+        });
+      }
+
+      await requireBoardMember(ctx, existingCard.list.boardId);
+
       const card = await ctx.prisma.card.delete({
         where: { id: input.id },
       });
@@ -178,7 +231,7 @@ export const cardsRouter = createTRPCRouter({
       };
     }),
 
-  reorder: publicProcedure
+  reorder: protectedProcedure
     .input(
       z.object({
         cards: z.array(
@@ -191,6 +244,42 @@ export const cardsRouter = createTRPCRouter({
       })
     )
     .mutation(async ({ ctx, input }) => {
+      const cardIds = input.cards.map((card) => card.id);
+      const listIds = input.cards.map((card) => card.listId);
+
+      const [existingCards, targetLists] = await Promise.all([
+        ctx.prisma.card.findMany({
+          where: { id: { in: cardIds } },
+          select: {
+            id: true,
+            list: { select: { boardId: true } },
+          },
+        }),
+        ctx.prisma.list.findMany({
+          where: { id: { in: listIds } },
+          select: { id: true, boardId: true },
+        }),
+      ]);
+
+      if (
+        existingCards.length !== new Set(cardIds).size ||
+        targetLists.length !== new Set(listIds).size
+      ) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Card or list not found",
+        });
+      }
+
+      const boardIds = new Set([
+        ...existingCards.map((card) => card.list.boardId),
+        ...targetLists.map((list) => list.boardId),
+      ]);
+
+      for (const boardId of boardIds) {
+        await requireBoardMember(ctx, boardId);
+      }
+
       await ctx.prisma.$transaction(
         input.cards.map((card) =>
           ctx.prisma.card.update({

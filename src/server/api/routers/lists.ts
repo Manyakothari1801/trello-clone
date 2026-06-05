@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { createTRPCRouter, publicProcedure } from "~/server/api/trpc";
+import { boardMemberProcedure, createTRPCRouter } from "~/server/api/trpc";
 
 const mapList = (list: {
   id: string;
@@ -15,7 +15,7 @@ const mapList = (list: {
 });
 
 export const listsRouter = createTRPCRouter({
-  create: publicProcedure
+  create: boardMemberProcedure
     .input(
       z.object({
         title: z.string().trim().min(1),

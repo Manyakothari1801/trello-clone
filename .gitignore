@@ -45,3 +45,11 @@ yarn-error.log*
 # idea files
 .idea
 /generated/prisma
+
+# clerk configuration (can include secrets)
+/.clerk/
+
+*.log
+.codex-dev*
+.next-dev*
+.next

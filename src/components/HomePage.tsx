@@ -3,7 +3,17 @@
 import dynamic from "next/dynamic";
 import "react-quill-new/dist/quill.snow.css";
 import type { inferRouterOutputs } from "@trpc/server";
-import { useState, type ReactNode, type KeyboardEvent, type MouseEvent, useEffect } from "react";
+import {
+  useState,
+  useRef,
+  type CSSProperties,
+  type ReactNode,
+  type ChangeEvent,
+  type KeyboardEvent,
+  type MouseEvent,
+  useEffect,
+} from "react";
+import { useClerk, useSessionList, useUser } from "@clerk/nextjs";
 import { useParams, useRouter } from "next/navigation";
 import {
   DragDropContext,
@@ -18,7 +28,7 @@ const ReactQuill = dynamic(
   () => import("react-quill-new"),
   { ssr: false }
 );
-interface Card {
+export interface Card {
   id: string;
   title: string;
   completed: boolean;
@@ -36,13 +46,64 @@ interface Card {
     name?: string | null;
     imageUrl?: string | null;
   };
+  createdAt?: string;
+  comments?: Array<{ body?: string | null; text?: string | null }>;
+  labels?: Array<{ color?: string | null; name?: string | null }>;
+  members?: Array<{ id?: string | null }>;
+  lastActivity?: string;
 }
 
-type Column = {
+export type Column = {
   id: string;
   title: string;
   color: string;
   cards: Card[];
+};
+
+type FilterState = {
+  keyword: string;
+  members: string[];
+  status: string[];
+  dueDate: string[];
+  labels: string[];
+  activity: string[];
+  matchMode: "any" | "exact";
+};
+
+type ShareRole = "admin" | "member" | "observer";
+
+type ShareBoardMember = {
+  id: string;
+  name: string;
+  username: string;
+  avatar?: string;
+  role: ShareRole;
+  isCurrentUser?: boolean;
+  subtitle?: string;
+};
+
+type ShareJoinRequest = {
+  id: string;
+  name: string;
+  username: string;
+};
+
+type ShareSettings = {
+  boardId: string;
+  inviteToken: string | null;
+  permission: ShareRole;
+  members: ShareBoardMember[];
+  joinRequests: ShareJoinRequest[];
+};
+
+const initialFilters: FilterState = {
+  keyword: "",
+  members: [],
+  status: [],
+  dueDate: [],
+  labels: [],
+  activity: [],
+  matchMode: "any",
 };
 
 type CommentResponse = {
@@ -79,17 +140,76 @@ type NotificationResponse = RouterOutputs["notifications"]["list"][number];
 type IntegrationResponse = RouterOutputs["integrations"]["list"][number];
 
 type IntegrationProvider = IntegrationResponse["provider"];
+type TodoProvider = IntegrationProvider | "mobile";
 
-const currentUserId = "user_1";
+type WorkspaceResponse = RouterOutputs["workspaces"]["list"][number];
+type WorkspaceBoard = NonNullable<WorkspaceResponse["boards"]>[number];
+
+type AccountSwitcherAccount = {
+  userId: string;
+  sessionId?: string;
+  name: string;
+  email: string;
+  imageUrl?: string;
+};
+
+type ClerkUserMinimal = {
+  id?: string;
+  primaryEmailAddress?: { emailAddress?: string } | null;
+  imageUrl?: string | null;
+  firstName?: string | null;
+  lastName?: string | null;
+  fullName?: string | null;
+  username?: string | null;
+};
+
+const accountHistoryStorageKey = "trelloAccountSwitcherHistory";
+
+const readAccountHistory = (): AccountSwitcherAccount[] => {
+  if (typeof window === "undefined") return [];
+
+  try {
+    const parsed = JSON.parse(
+      window.localStorage.getItem(accountHistoryStorageKey) ?? "[]"
+    );
+
+    if (!Array.isArray(parsed)) return [];
+
+    return parsed.filter(
+      (account): account is AccountSwitcherAccount =>
+        typeof account?.userId === "string" &&
+        typeof account?.name === "string" &&
+        typeof account?.email === "string"
+    );
+  } catch {
+    return [];
+  }
+};
+
+const writeAccountHistory = (accounts: AccountSwitcherAccount[]) => {
+  if (typeof window === "undefined") return;
+  window.localStorage.setItem(accountHistoryStorageKey, JSON.stringify(accounts));
+};
+
+const upsertAccountHistory = (
+  accounts: AccountSwitcherAccount[],
+  account: AccountSwitcherAccount
+) => {
+  const withoutDuplicate = accounts.filter(
+    (existing) => existing.userId !== account.userId
+  );
+  return [account, ...withoutDuplicate].slice(0, 6);
+};
 
 const integrationDisplay: Record<
-  IntegrationProvider,
+  TodoProvider,
   {
     label: string;
     shortLabel: string;
     border: string;
     text: string;
     className: string;
+    description: string;
   }
 > = {
   gmail: {
@@ -98,13 +218,15 @@ const integrationDisplay: Record<
     border: "border-[#579DFF]",
     text: "text-[#579DFF]",
     className: "left-4 top-0 h-24 w-24 text-4xl",
+    description: "Capture starred emails and follow-ups as Inbox cards.",
   },
   google: {
-    label: "Google",
-    shortLabel: "G",
+    label: "Chrome extension",
+    shortLabel: "C",
     border: "border-[#B08B00]",
     text: "text-[#4285F4]",
     className: "right-2 top-10 h-24 w-24 text-4xl",
+    description: "Send links and page notes into Trello while browsing.",
   },
   slack: {
     label: "Slack",
@@ -112,13 +234,23 @@ const integrationDisplay: Record<
     border: "border-[#00C781]",
     text: "text-[#00C781]",
     className: "left-0 top-36 h-20 w-20 text-3xl",
+    description: "Turn important messages into cards from your workspace.",
   },
   microsoft: {
-    label: "Microsoft",
+    label: "Microsoft Teams",
     shortLabel: "T",
     border: "border-[#C97CFF]",
     text: "text-[#C97CFF]",
     className: "bottom-4 right-8 h-20 w-20 text-3xl",
+    description: "Collect assigned Teams action items in your private Inbox.",
+  },
+  mobile: {
+    label: "Mobile app",
+    shortLabel: "P",
+    border: "border-[#F7C600]",
+    text: "text-[#F7C600]",
+    className: "left-20 top-24 h-20 w-20 text-4xl",
+    description: "Add tasks from your phone and keep them synced here.",
   },
 };
 
@@ -189,8 +321,1095 @@ const getMemberInitials = (fullName?: string | null) => {
     .join("");
 };
 
+const getUserDisplayName = (user?: {
+  fullName?: string | null;
+  username?: string | null;
+  firstName?: string | null;
+  lastName?: string | null;
+} | null) => {
+  if (!user) return "Trello member";
+
+  const name =
+    user.fullName ||
+    [user.firstName, user.lastName].filter(Boolean).join(" ").trim() ||
+    user.username;
+
+  return name || "Trello member";
+};
+
+const getUserHandle = (user?: {
+  username?: string | null;
+  primaryEmailAddress?: { emailAddress?: string | null } | null;
+} | null) => {
+  if (user?.username) return `@${user.username}`;
+
+  const emailName = user?.primaryEmailAddress?.emailAddress?.split("@")[0];
+  return emailName ? `@${emailName}` : "@trellomember";
+};
+
+type ShortcutSection = {
+  title: string;
+  description: ReactNode;
+  keys: string[];
+  showHelp?: boolean;
+};
+
+const shortcutSections: ShortcutSection[] = [
+  {
+    title: "Bulk select cards",
+    keys: ["Shift", "Click"],
+    description: (
+      <>
+        <p>
+          When hovering over a card, pressing Shift + click will allow you to
+          start bulk selecting cards in your Inbox and the current board
+          displayed. Pressing Shift + click on a second card allows you to
+          select a range of cards in a single list.
+        </p>
+        <p>
+          Right clicking on any selected card or pressing "e" will display a
+          bulk actions menu.
+        </p>
+      </>
+    ),
+  },
+  {
+    title: "Navigate cards",
+    keys: ["<-", "down / J", "up / K", "->"],
+    description:
+      'Pressing the arrow keys will select adjacent cards on a board. Pressing "j" will select the card below the current card. Pressing "k" will select the card above the current card.',
+  },
+  {
+    title: "Navigate card backs",
+    keys: ["<- / K", "-> / J"],
+    description:
+      'Pressing the left and right arrow keys will open adjacent cards in a list. Pressing "j" or the right arrow will open the card below the current card. Pressing "k" or the left arrow will open the card above the current card.',
+  },
+  {
+    title: "Copy card",
+    keys: ["Command/Control", "C / V"],
+    description:
+      "When hovering over a card, pressing Control + C (Windows) or Command + C (Mac) will copy the card to your clipboard. Pasting by pressing Control + V (Windows) or Command + V (Mac) while hovering over a list will copy the card to the list. This will work between different boards.",
+  },
+  {
+    title: "Move card",
+    keys: ["Command/Control", "X / V"],
+    description:
+      "When hovering over a card, pressing Control + X (Windows) or Command + X (Mac) will copy card to your clipboard. Pasting by pressing Control + V (Windows) or Command + V (Mac) while hovering over a list will move the card to the list. This will work between different boards.",
+  },
+  {
+    title: "Create new card with text",
+    keys: ["Command/Control", "V"],
+    description:
+      'When on a board, create a new card with a copied link or text with "Control/Command + V".',
+  },
+  {
+    title: "Attach link",
+    keys: ["Command/Control", "V"],
+    description:
+      'When viewing a card, attach a copied link with "Control/Command + V".',
+  },
+  {
+    title: "Toggle board menu",
+    keys: ["]"],
+    description:
+      'Pressing "]" will collapse or expand the board menu, the sidebar on the right.',
+  },
+  {
+    title: "Open header boards menu",
+    keys: ["B"],
+    description:
+      'Pressing "b" lets you quickly search for boards. Navigate search results with the up and down arrows. Pressing enter with a board selected will open it.',
+  },
+  {
+    title: "Focus search box",
+    keys: ["/"],
+    description:
+      'Pressing "/" puts the cursor in the search box in the header.',
+  },
+  {
+    title: "Archive card",
+    keys: ["C"],
+    description: 'Pressing "c" will archive a card.',
+  },
+  {
+    title: "Due date",
+    keys: ["D"],
+    description: 'Pressing "d" will open the due date picker for a card.',
+  },
+  {
+    title: "Add checklist",
+    keys: ["-"],
+    description: 'Pressing "-" will add a checklist to a card.',
+  },
+  {
+    title: "Quick edit mode",
+    keys: ["E"],
+    description:
+      'If hovering over a card, pressing "e" will open quick edit mode, which lets you quickly edit the title and other card attributes.',
+  },
+  {
+    title: "Close menu / Cancel editing",
+    keys: ["Esc"],
+    description:
+      'Pressing "esc" will close an open dialog window or pop-over or cancel edits and comments you are composing.',
+  },
+  {
+    title: "Save text",
+    keys: ["Command/Control", "Enter"],
+    description:
+      "Pressing Control + Enter (Windows) or Command + Enter (Mac) will save any text you are writing. This works when writing or editing comments, editing the card title, list title, description, and other things.",
+  },
+  {
+    title: "Open card",
+    keys: ["Enter"],
+    description:
+      'Pressing "enter" will open the currently selected card. Pressing "shift + enter" while submitting a card will open it immediately after creating it.',
+  },
+  {
+    title: "Open card filter menu",
+    keys: ["F"],
+    description:
+      'Use "f" to open the card filter menu. The search by title input is automatically focused.',
+  },
+  {
+    title: "Label",
+    keys: ["L"],
+    description: (
+      <>
+        <p>
+          Pressing "l" opens a pop-over of the available labels. Clicking a
+          label will add or remove it from the card.
+        </p>
+        <p>
+          Pressing one of the following number keys, will apply or remove that
+          label.
+        </p>
+      </>
+    ),
+  },
+  {
+    title: "Toggle label names",
+    keys: [";"],
+    description:
+      'Pressing the semicolon key ";" shows or hides the names of labels on a board. You can also click any label on a board to toggle this.',
+  },
+  {
+    title: "Add / remove members",
+    keys: ["M"],
+    description:
+      "Pressing \"m\" opens the add / remove members menu. Clicking a member's avatar will assign or unassign that person.",
+  },
+  {
+    title: "Insert new card",
+    keys: ["N"],
+    description:
+      'Pressing "n" opens a pop-over that allows you to add a card after the currently selected card, or in an empty list.',
+  },
+  {
+    title: "Move card to adjacent list",
+    keys: [",", ".", "<", ">"],
+    description:
+      'Pressing "," or "." will move a card to the bottom of the adjacent left or right list. Pressing the left or right angle brackets (< and >) will move a card to the top of the adjacent left or right list.',
+  },
+  {
+    title: "My cards filter",
+    keys: ["Q"],
+    description: 'Pressing the "q" key toggles the "cards assigned to me" filter.',
+  },
+  {
+    title: "Watch",
+    keys: ["S"],
+    description:
+      'Pressing "s" will allow you to watch or unwatch a card. Watching a card will notify you of actions related to the card.',
+  },
+  {
+    title: "Assign self",
+    keys: ["Space"],
+    description: 'Pressing "space" will assign (or unassign) yourself to a card.',
+  },
+  {
+    title: "Undo action",
+    keys: ["Z"],
+    showHelp: true,
+    description: 'Pressing "Z" will undo your last action on a card.',
+  },
+  {
+    title: "Redo action",
+    keys: ["Shift", "Z"],
+    showHelp: true,
+    description:
+      'After undoing an action, pressing "Shift + Z" will redo the last action that was undone.',
+  },
+  {
+    title: "Repeat action",
+    keys: ["R"],
+    showHelp: true,
+    description:
+      'When viewing or hovering over a card, pressing "R" will repeat your last action from a different card.',
+  },
+  {
+    title: "Scroll sideways",
+    keys: ["Shift", "Scroll"],
+    description:
+      'Hold "Shift" while scrolling with your mouse to scroll left and right on a board.',
+  },
+];
+
+const labelShortcutRows = [
+  ["1", "Green"],
+  ["2", "Yellow"],
+  ["3", "Orange"],
+  ["4", "Red"],
+  ["5", "Purple"],
+  ["6", "Blue"],
+  ["7", "Sky"],
+  ["8", "Lime"],
+  ["9", "Pink"],
+  ["0", "Black"],
+];
+
+const workspaceTypes = [
+  "Education",
+  "Human Resources",
+  "Engineering-IT",
+  "Sales CRM",
+  "Small Business",
+  "Marketing",
+  "Operations",
+  "Other",
+];
+
+const educationTemplates = [
+  "Teaching: Weekly Planning",
+  "Lesson Planning",
+  "Learn A Language",
+  "Syllabus Template",
+];
+
+const boardBackgrounds = [
+  "bg-[linear-gradient(135deg,#1d4ed8,#38bdf8)]",
+  "bg-[linear-gradient(135deg,#0f172a,#475569)]",
+  "bg-[linear-gradient(135deg,#92400e,#f97316)]",
+  "bg-[linear-gradient(135deg,#581c87,#ec4899)]",
+];
+
+const boardColors = [
+  "#173B6D",
+  "#2E86AB",
+  "#0C66E4",
+  "#7D4E98",
+  "#C97CFF",
+];
+
+const BOARD_BACKGROUND_STORAGE_KEY = "boardBackground";
+
+const DEFAULT_BOARD_BACKGROUND =
+  "linear-gradient(135deg,#4c1d95 0%,#7c3aed 50%,#2563eb 100%)";
+
+type BoardBackgroundSelection =
+  | { kind: "default" }
+  | { kind: "color"; value: string }
+  | { kind: "image"; value: string; label?: string };
+
+const soothingBoardColors = [
+  "#F5F7FA",
+  "#E8F0FE",
+  "#DCECFB",
+  "#F8EDEB",
+  "#FFF3B0",
+  "#D8F3DC",
+  "#E0FBFC",
+  "#CDB4DB",
+  "#A8DADC",
+  "#BDE0FE",
+  "#E9EDC9",
+  "#CCD5AE",
+];
+
+const boardPhotoBackgrounds = [
+  {
+    label: "Nature landscape",
+    url: "https://images.unsplash.com/photo-1500530855697-b586d89ba3ee?auto=format&fit=crop&w=900&q=80",
+  },
+  {
+    label: "Mountains",
+    url: "https://images.unsplash.com/photo-1501785888041-af3ef285b470?auto=format&fit=crop&w=900&q=80",
+  },
+  {
+    label: "Beach",
+    url: "https://images.unsplash.com/photo-1507525428034-b723cf961d3e?auto=format&fit=crop&w=900&q=80",
+  },
+  {
+    label: "Forest",
+    url: "https://images.unsplash.com/photo-1448375240586-882707db888b?auto=format&fit=crop&w=900&q=80",
+  },
+  {
+    label: "Waterfall",
+    url: "https://images.unsplash.com/photo-1432405972618-c60b0225b8f9?auto=format&fit=crop&w=900&q=80",
+  },
+  {
+    label: "Lake",
+    url: "https://images.unsplash.com/photo-1500534314209-a25ddb2bd429?auto=format&fit=crop&w=900&q=80",
+  },
+  {
+    label: "Sunset",
+    url: "https://images.unsplash.com/photo-1501973801540-537f08ccae7b?auto=format&fit=crop&w=900&q=80",
+  },
+  {
+    label: "Historical monument",
+    url: "https://images.unsplash.com/photo-1548013146-72479768bada?auto=format&fit=crop&w=900&q=80",
+  },
+  {
+    label: "Architecture",
+    url: "https://images.unsplash.com/photo-1518005020951-eccb494ad742?auto=format&fit=crop&w=900&q=80",
+  },
+  {
+    label: "Minimal wallpaper",
+    url: "https://images.unsplash.com/photo-1497366754035-f200968a6e72?auto=format&fit=crop&w=900&q=80",
+  },
+];
+
+function ShortcutKey({ value }: { value: string }) {
+  return (
+    <span className="inline-flex min-h-10 min-w-12 items-center justify-center rounded-md border border-[#1E2228] bg-[#2F3136] px-3 text-lg font-bold text-[#D5D6DA] shadow-[inset_0_-1px_0_rgba(0,0,0,0.5)]">
+      {value}
+    </span>
+  );
+}
+
+function KeyboardShortcutsModal({
+  shortcutsEnabled,
+  onClose,
+  onToggleShortcuts,
+}: {
+  shortcutsEnabled: boolean;
+  onClose: () => void;
+  onToggleShortcuts: () => void;
+}) {
+  return (
+    <div className="fixed inset-0 z-[1200] flex items-start justify-center bg-black/60 px-4 py-2">
+      <div className="max-h-[94vh] w-[760px] overflow-y-auto rounded-xl bg-[#282A2E] text-[#D5D6DA] shadow-2xl">
+        <div className="sticky top-0 z-10 border-b border-[#45484F] bg-[#282A2E] px-8 py-6">
+          <div className="flex items-center justify-between gap-6">
+            <h2 className="text-2xl font-bold tracking-tight">
+              Keyboard shortcuts
+            </h2>
+
+            <div className="flex items-center gap-4">
+              <span className="text-lg font-semibold">
+                Shortcuts {shortcutsEnabled ? "enabled" : "disabled"}
+              </span>
+              <button
+                type="button"
+                onClick={onToggleShortcuts}
+                className={`flex h-6 w-12 items-center rounded-full px-1 transition ${
+                  shortcutsEnabled
+                    ? "justify-end bg-[#9BD54A]"
+                    : "justify-start bg-[#6D7179]"
+                }`}
+                aria-pressed={shortcutsEnabled}
+                aria-label={
+                  shortcutsEnabled
+                    ? "Disable keyboard shortcuts"
+                    : "Enable keyboard shortcuts"
+                }
+              >
+                {shortcutsEnabled && (
+                  <span className="mr-1 text-sm font-bold text-[#1D2125]">
+                    v
+                  </span>
+                )}
+                <span className="h-4 w-4 rounded-full bg-[#1D2125]" />
+              </button>
+              <button
+                type="button"
+                onClick={onClose}
+                className="text-4xl leading-none text-[#AEB0B6] hover:text-white"
+                aria-label="Close keyboard shortcuts"
+              >
+                x
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div className="px-8 pb-6">
+          {shortcutSections.map((section) => (
+            <section
+              key={section.title}
+              className="border-b border-[#3E424A] py-5"
+            >
+              <div className="mb-3 flex items-start justify-between gap-5">
+                <h3 className="text-xl font-bold">
+                  {section.title}
+                  {section.showHelp && (
+                    <span className="ml-2 inline-flex h-5 w-5 items-center justify-center rounded-full border border-[#579DFF] text-sm text-[#579DFF]">
+                      ?
+                    </span>
+                  )}
+                </h3>
+                <div className="flex flex-wrap justify-end gap-3">
+                  {section.keys.map((key) => (
+                    <ShortcutKey key={`${section.title}-${key}`} value={key} />
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-3 text-lg leading-7 text-[#C7C9CE]">
+                {typeof section.description === "string" ? (
+                  <p>{section.description}</p>
+                ) : (
+                  section.description
+                )}
+              </div>
+
+              {section.title === "Label" && (
+                <table className="mt-4 w-full border-collapse text-lg">
+                  <thead>
+                    <tr className="bg-[#36383D]">
+                      <th className="border border-[#45484F] px-4 py-3 text-center font-bold">
+                        Key
+                      </th>
+                      <th className="border border-[#45484F] px-4 py-3 text-center font-bold">
+                        Label color
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {labelShortcutRows.map(([key, color]) => (
+                      <tr key={key}>
+                        <td className="w-[35%] border border-[#33363C] px-4 py-2">
+                          {key}
+                        </td>
+                        <td className="border border-[#33363C] px-4 py-2">
+                          {color}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </section>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
 
 
+
+
+const getBoardBackgroundStyle = (
+  selection: BoardBackgroundSelection
+): CSSProperties => {
+  if (selection.kind === "image") {
+    return {
+      backgroundImage: `linear-gradient(rgba(8,10,14,0.12),rgba(8,10,14,0.12)), url("${selection.value}")`,
+      backgroundPosition: "center",
+      backgroundSize: "cover",
+      backgroundRepeat: "no-repeat",
+    };
+  }
+
+  if (selection.kind === "color") {
+    return {
+      backgroundColor: selection.value,
+    };
+  }
+
+  return {
+    backgroundImage: DEFAULT_BOARD_BACKGROUND,
+  };
+};
+
+function BackgroundPreview({
+  selection,
+}: {
+  selection: BoardBackgroundSelection;
+}) {
+  const label =
+    selection.kind === "image"
+      ? selection.label ?? "Custom image"
+      : selection.kind === "color"
+        ? selection.value
+        : "Default gradient";
+
+  return (
+    <div className="rounded-xl border border-[#45484F] bg-[#202329] p-2">
+      <p className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-[#9FA3AA]">
+        Current background
+      </p>
+      <div
+        className="h-20 rounded-lg bg-cover bg-center transition-all duration-300"
+        style={getBoardBackgroundStyle(selection)}
+      />
+      <p className="mt-2 truncate text-xs text-[#BFC3C9]">{label}</p>
+    </div>
+  );
+}
+
+function PhotosTab({
+  selected,
+  onSelect,
+}: {
+  selected: BoardBackgroundSelection;
+  onSelect: (selection: BoardBackgroundSelection) => void;
+}) {
+  const [loadedCount, setLoadedCount] = useState(0);
+  const isLoading = loadedCount < Math.min(3, boardPhotoBackgrounds.length);
+
+  return (
+    <div className="space-y-3">
+      {isLoading && (
+        <div className="grid grid-cols-3 gap-2">
+          {Array.from({ length: 6 }).map((_, index) => (
+            <div
+              key={index}
+              className="h-20 animate-pulse rounded-lg bg-[#3A3D44]"
+            />
+          ))}
+        </div>
+      )}
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+        {boardPhotoBackgrounds.map((photo) => {
+          const isSelected =
+            selected.kind === "image" && selected.value === photo.url;
+
+          return (
+            <button
+              key={photo.url}
+              type="button"
+              onClick={() =>
+                onSelect({
+                  kind: "image",
+                  value: photo.url,
+                  label: photo.label,
+                })
+              }
+              className={`group relative h-20 overflow-hidden rounded-lg border-2 bg-[#34373C] transition duration-150 hover:scale-[1.015] hover:brightness-110 ${
+                isSelected ? "border-[#85B8FF]" : "border-transparent"
+              }`}
+              aria-label={`Use ${photo.label} background`}
+            >
+              <img
+                src={photo.url}
+                alt=""
+                loading="lazy"
+                onLoad={() => setLoadedCount((count) => count + 1)}
+                className="h-full w-full object-cover"
+              />
+              <span className="absolute inset-x-0 bottom-0 bg-black/45 px-2 py-1 text-left text-[11px] font-semibold text-white opacity-0 transition duration-150 group-hover:opacity-100">
+                {photo.label}
+              </span>
+              {isSelected && (
+                <span className="absolute right-2 top-2 flex h-5 w-5 items-center justify-center rounded-full bg-[#85B8FF] text-xs font-bold text-black">
+                  ✓
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function ColorsTab({
+  selected,
+  onSelect,
+}: {
+  selected: BoardBackgroundSelection;
+  onSelect: (selection: BoardBackgroundSelection) => void;
+}) {
+  return (
+    <div className="grid grid-cols-4 gap-2">
+      {soothingBoardColors.map((color) => {
+        const isSelected = selected.kind === "color" && selected.value === color;
+
+        return (
+          <button
+            key={color}
+            type="button"
+            onClick={() => onSelect({ kind: "color", value: color })}
+            className={`flex h-14 items-center justify-center rounded-lg border-2 text-sm font-bold text-[#172B4D] transition duration-150 hover:scale-[1.03] ${
+              isSelected ? "border-[#85B8FF]" : "border-transparent"
+            }`}
+            style={{ backgroundColor: color }}
+            aria-label={`Use ${color} background`}
+          >
+            {isSelected ? "✓" : ""}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function CustomUploadTab({
+  selected,
+  onSelect,
+}: {
+  selected: BoardBackgroundSelection;
+  onSelect: (selection: BoardBackgroundSelection) => void;
+}) {
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result !== "string") return;
+
+      onSelect({
+        kind: "image",
+        value: reader.result,
+        label: file.name,
+      });
+    };
+    reader.readAsDataURL(file);
+  };
+
+  return (
+    <div className="space-y-3">
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="image/*"
+        onChange={handleFileChange}
+        className="hidden"
+      />
+      <button
+        type="button"
+        onClick={() => fileInputRef.current?.click()}
+        className="flex h-24 w-full items-center justify-center rounded-xl border border-dashed border-[#62666F] bg-[#34373C] text-4xl font-light text-[#AEB0B6] transition duration-150 hover:border-[#85B8FF] hover:bg-[#3B3D42]"
+      >
+        +
+      </button>
+      {selected.kind === "image" && selected.value.startsWith("data:") && (
+        <div
+          className="h-28 rounded-xl bg-cover bg-center"
+          style={{ backgroundImage: `url("${selected.value}")` }}
+        />
+      )}
+      <p className="text-xs leading-5 text-[#AEB0B6]">
+        Choose an image from your Desktop, Downloads, Documents, or any local
+        folder.
+      </p>
+    </div>
+  );
+}
+
+function ChangeBackgroundPanel({
+  selection,
+  onSelect,
+  onClose,
+}: {
+  selection: BoardBackgroundSelection;
+  onSelect: (selection: BoardBackgroundSelection) => void;
+  onClose: () => void;
+}) {
+  const [activeTab, setActiveTab] = useState<"photos" | "colors" | "custom" | null>(
+    null
+  );
+
+  const title =
+    activeTab === "photos"
+      ? "Photos"
+      : activeTab === "colors"
+        ? "Colors"
+        : activeTab === "custom"
+          ? "Custom"
+          : "Change background";
+
+  return (
+    <div className="fixed inset-0 z-[1000] flex items-center justify-center bg-black/60 px-3">
+      <div className="max-h-[84vh] w-full max-w-[420px] overflow-y-auto rounded-xl bg-[#282A2E] p-4 text-[#D5D6DA] shadow-2xl ring-1 ring-black/30">
+        <div className="mb-4 flex h-8 items-center justify-between">
+          <button
+            type="button"
+            onClick={() => (activeTab ? setActiveTab(null) : onClose())}
+            className="flex h-7 w-7 items-center justify-center rounded text-lg text-[#C7C9CE] transition-colors duration-150 hover:bg-[#3B3D42]"
+            aria-label={activeTab ? "Back" : "Close background picker"}
+          >
+            {"<"}
+          </button>
+          <h2 className="text-[17px] font-bold text-[#C7C9CE]">{title}</h2>
+          <button
+            type="button"
+            onClick={onClose}
+            className="flex h-7 w-7 items-center justify-center rounded text-xl leading-none text-[#C7C9CE] transition-colors duration-150 hover:bg-[#3B3D42] hover:text-white"
+            aria-label="Close background picker"
+          >
+            ×
+          </button>
+        </div>
+
+        {!activeTab ? (
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 gap-3">
+              <button
+                type="button"
+                onClick={() => setActiveTab("photos")}
+                className="group text-left"
+              >
+                <div className="grid h-[104px] grid-cols-2 gap-1 overflow-hidden rounded-xl bg-[#34373C] p-1 transition duration-150 group-hover:brightness-110">
+                  {boardPhotoBackgrounds.slice(0, 4).map((photo) => (
+                    <img
+                      key={photo.url}
+                      src={photo.url}
+                      alt=""
+                      loading="lazy"
+                      className="h-full w-full rounded-md object-cover"
+                    />
+                  ))}
+                </div>
+                <p className="mt-2 text-center text-[15px] font-semibold text-[#BFC3C9]">
+                  Photos
+                </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab("colors")}
+                className="group text-left"
+              >
+                <div className="flex h-[104px] flex-col justify-center gap-3 rounded-xl bg-[#145F91] p-3 transition duration-150 group-hover:brightness-110">
+                  <div className="h-8 rounded bg-[linear-gradient(135deg,#CDB4DB,#7C3AED)]" />
+                  <div className="h-8 rounded bg-[linear-gradient(135deg,#E83E8C,#FF7A70)]" />
+                </div>
+                <p className="mt-2 text-center text-[15px] font-semibold text-[#BFC3C9]">
+                  Colors
+                </p>
+              </button>
+            </div>
+
+            <div className="h-px bg-[#45484F]" />
+
+            <div>
+              <h3 className="mb-2 text-[16px] font-bold text-[#D5D6DA]">
+                Custom
+              </h3>
+              <CustomUploadTab selected={selection} onSelect={onSelect} />
+            </div>
+
+            <BackgroundPreview selection={selection} />
+
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => onSelect({ kind: "color", value: "#1F2937" })}
+                className="flex-1 rounded-lg border border-[#45484F] px-3 py-2 text-xs font-semibold text-[#C7C9CE] transition duration-150 hover:bg-[#34373C]"
+              >
+                Remove Background
+              </button>
+              <button
+                type="button"
+                onClick={() => onSelect({ kind: "default" })}
+                className="flex-1 rounded-lg bg-[#579DFF] px-3 py-2 text-xs font-semibold text-black transition duration-150 hover:bg-[#85B8FF]"
+              >
+                Reset to Default
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-4">
+            {activeTab === "photos" && (
+              <PhotosTab selected={selection} onSelect={onSelect} />
+            )}
+            {activeTab === "colors" && (
+              <ColorsTab selected={selection} onSelect={onSelect} />
+            )}
+            {activeTab === "custom" && (
+              <CustomUploadTab selected={selection} onSelect={onSelect} />
+            )}
+            <BackgroundPreview selection={selection} />
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => onSelect({ kind: "color", value: "#1F2937" })}
+                className="flex-1 rounded-lg border border-[#45484F] px-3 py-2 text-xs font-semibold text-[#C7C9CE] transition duration-150 hover:bg-[#34373C]"
+              >
+                Remove Background
+              </button>
+              <button
+                type="button"
+                onClick={() => onSelect({ kind: "default" })}
+                className="flex-1 rounded-lg bg-[#579DFF] px-3 py-2 text-xs font-semibold text-black transition duration-150 hover:bg-[#85B8FF]"
+              >
+                Reset to Default
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ChangeBackgroundDrawer({
+  selection,
+  onSelect,
+  onClose,
+}: {
+  selection: BoardBackgroundSelection;
+  onSelect: (selection: BoardBackgroundSelection) => void;
+  onClose: () => void;
+}) {
+  const [activeTab, setActiveTab] = useState<"photos" | "colors" | "custom">(
+    "photos"
+  );
+
+  return (
+    <div className="fixed inset-0 z-[1500] bg-black/30">
+      <style>{`
+        @keyframes boardBackgroundDrawerIn {
+          from { opacity: 0; transform: translateX(24px); }
+          to { opacity: 1; transform: translateX(0); }
+        }
+      `}</style>
+      <button
+        type="button"
+        className="absolute inset-0 cursor-default"
+        onClick={onClose}
+        aria-label="Close background drawer overlay"
+      />
+      <aside className="absolute right-3 top-3 z-[1510] h-[calc(100%-24px)] w-[min(320px,calc(100vw-24px))] overflow-hidden rounded-2xl bg-[#282A2E] text-[#D5D6DA] shadow-2xl ring-1 ring-black/40 [animation:boardBackgroundDrawerIn_0.18s_ease-out]">
+        <div className="flex h-12 items-center justify-between border-b border-[#3B3D42] px-4">
+          <h2 className="text-[16px] font-bold text-[#D5D6DA]">
+            Change Background
+          </h2>
+          <button
+            type="button"
+            onClick={onClose}
+            className="flex h-7 w-7 items-center justify-center rounded text-xl leading-none text-[#BFC3C9] transition-colors duration-150 hover:bg-[#3B3D42] hover:text-white"
+            aria-label="Close Change Background"
+          >
+            ×
+          </button>
+        </div>
+
+        <div className="flex gap-1 border-b border-[#3B3D42] px-3 py-2">
+          {[
+            { key: "photos", label: "Photos" },
+            { key: "colors", label: "Colors" },
+            { key: "custom", label: "Custom" },
+          ].map((tab) => (
+            <button
+              key={tab.key}
+              type="button"
+              onClick={() =>
+                setActiveTab(tab.key as "photos" | "colors" | "custom")
+              }
+              className={`flex-1 rounded-md px-2 py-1.5 text-[13px] font-semibold transition-colors duration-150 ${
+                activeTab === tab.key
+                  ? "bg-[#1D4E9E] text-[#85B8FF]"
+                  : "text-[#BFC3C9] hover:bg-[#3B3D42]"
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="h-[calc(100%-96px)] space-y-4 overflow-y-auto p-3">
+          <BackgroundPreview selection={selection} />
+
+          {activeTab === "photos" && (
+            <PhotosTab selected={selection} onSelect={onSelect} />
+          )}
+          {activeTab === "colors" && (
+            <ColorsTab selected={selection} onSelect={onSelect} />
+          )}
+          {activeTab === "custom" && (
+            <CustomUploadTab selected={selection} onSelect={onSelect} />
+          )}
+
+          <div className="grid grid-cols-1 gap-2">
+            <button
+              type="button"
+              onClick={() => onSelect({ kind: "color", value: "#1F2937" })}
+              className="rounded-lg border border-[#45484F] px-3 py-2 text-xs font-semibold text-[#C7C9CE] transition duration-150 hover:bg-[#34373C]"
+            >
+              Remove Background
+            </button>
+            <button
+              type="button"
+              onClick={() => onSelect({ kind: "default" })}
+              className="rounded-lg bg-[#579DFF] px-3 py-2 text-xs font-semibold text-black transition duration-150 hover:bg-[#85B8FF]"
+            >
+              Reset to Default Background
+            </button>
+          </div>
+        </div>
+      </aside>
+    </div>
+  );
+}
+
+const toggleFilterValue = (values: string[], value: string) =>
+  values.includes(value)
+    ? values.filter((item) => item !== value)
+    : [...values, value];
+
+const getCardLabelValues = (card: Card) => {
+  const labels = card.labels?.flatMap((label) =>
+    [label.color, label.name].filter((value): value is string => Boolean(value))
+  ) ?? [];
+
+  return [...labels, card.label, card.labelId].filter(
+    (value): value is string => Boolean(value)
+  );
+};
+
+const getCardMemberValues = (card: Card) => {
+  const members = card.members?.map((member) => member.id).filter(
+    (value): value is string => Boolean(value)
+  ) ?? [];
+
+  return [...members, card.assigneeId].filter(
+    (value): value is string => Boolean(value)
+  );
+};
+
+const isWithinDays = (dateValue: string | undefined, days: number) => {
+  if (!dateValue) return false;
+
+  const dueDate = new Date(dateValue);
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+
+  const limit = new Date(today);
+  limit.setDate(today.getDate() + days);
+
+  return dueDate >= today && dueDate <= limit;
+};
+
+const isOverdue = (dateValue: string | undefined) => {
+  if (!dateValue) return false;
+
+  const dueDate = new Date(dateValue);
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+
+  return dueDate < today;
+};
+
+const isActiveWithinDays = (
+  dateValue: string | undefined,
+  days: number
+) => {
+  if (!dateValue) return false;
+
+  const activityDate = new Date(dateValue);
+  const today = new Date();
+  const limit = new Date(today);
+  limit.setDate(today.getDate() - days);
+
+  return activityDate >= limit;
+};
+
+const cardMatchesFilters = (
+  card: Card,
+  filters: FilterState,
+  currentUserId: string
+) => {
+  const keyword = filters.keyword.trim().toLowerCase();
+
+  if (keyword) {
+    const searchableText = [
+      card.title,
+      card.description,
+      card.label,
+      card.labelId,
+      ...getCardLabelValues(card),
+      ...(card.comments ?? []).map(
+        (comment) => comment.body ?? comment.text ?? ""
+      ),
+    ]
+      .join(" ")
+      .toLowerCase();
+
+    if (!searchableText.includes(keyword)) return false;
+  }
+
+  if (filters.members.length > 0) {
+    const cardMembers = getCardMemberValues(card);
+    const checks = filters.members.map((memberFilter) => {
+      if (memberFilter === "none") return cardMembers.length === 0;
+      if (memberFilter === "me") return Boolean(currentUserId) && cardMembers.includes(currentUserId);
+      return cardMembers.includes(memberFilter);
+    });
+
+    if (filters.matchMode === "exact" ? !checks.every(Boolean) : !checks.some(Boolean)) {
+      return false;
+    }
+  }
+
+  if (filters.status.length > 0) {
+    const checks = filters.status.map((statusFilter) =>
+      statusFilter === "complete" ? card.completed : !card.completed
+    );
+
+    if (!checks.some(Boolean)) return false;
+  }
+
+  if (filters.dueDate.length > 0) {
+    const checks = filters.dueDate.map((dueFilter) => {
+      if (dueFilter === "none") return !card.dueDate;
+      if (dueFilter === "overdue") return isOverdue(card.dueDate);
+      if (dueFilter === "day") return isWithinDays(card.dueDate, 1);
+      if (dueFilter === "week") return isWithinDays(card.dueDate, 7);
+      if (dueFilter === "month") return isWithinDays(card.dueDate, 30);
+      return false;
+    });
+
+    if (!checks.some(Boolean)) return false;
+  }
+
+  if (filters.labels.length > 0) {
+    const cardLabels = getCardLabelValues(card).map((label) =>
+      label.toLowerCase()
+    );
+    const checks = filters.labels.map((labelFilter) => {
+      if (labelFilter === "none") return cardLabels.length === 0;
+
+      return cardLabels.includes(labelFilter.toLowerCase());
+    });
+
+    if (filters.matchMode === "exact" ? !checks.every(Boolean) : !checks.some(Boolean)) {
+      return false;
+    }
+  }
+
+  if (filters.activity.length > 0) {
+    const activityDate = card.lastActivity ?? card.createdAt;
+    const checks = filters.activity.map((activityFilter) => {
+      if (activityFilter === "week") return isActiveWithinDays(activityDate, 7);
+      if (activityFilter === "two-weeks") return isActiveWithinDays(activityDate, 14);
+      if (activityFilter === "four-weeks") return isActiveWithinDays(activityDate, 28);
+      if (activityFilter === "without-four-weeks") {
+        return !activityDate || !isActiveWithinDays(activityDate, 28);
+      }
+      return false;
+    });
+
+    if (!checks.some(Boolean)) return false;
+  }
+
+  return true;
+};
+
+const getActiveFilterCount = (filters: FilterState) =>
+  (filters.keyword.trim() ? 1 : 0) +
+  filters.members.length +
+  filters.status.length +
+  filters.dueDate.length +
+  filters.labels.length +
+  filters.activity.length;
 
 const mapBoardDetailsToColumns = (board: BoardDetailsResponse): Column[] => {
   const palette = ["bg-[#2B313A]", "bg-[#146C43]", "bg-black"];
@@ -212,6 +1431,7 @@ const mapBoardDetailsToColumns = (board: BoardDetailsResponse): Column[] => {
       assignee: card.assignee,
       description: card.description ?? "",
       isArchived: card.isArchived,
+      createdAt: card.createdAt,
     })),
   }));
 };
@@ -230,6 +1450,7 @@ const mapInboxCards = (inbox: BoardInboxResponse): Card[] =>
     assignee: card.assignee,
     description: card.description ?? "",
     isArchived: card.isArchived,
+    createdAt: card.createdAt,
   }));
 
 export default function HomePage({
@@ -243,6 +1464,26 @@ export default function HomePage({
 }) {
   const params = useParams();
   const router = useRouter();
+  const { user } = useUser();
+  const clerkUser = user as ClerkUserMinimal | undefined;
+  const clerk = useClerk();
+  const sessionList = useSessionList();
+  const currentUserId = clerkUser?.id ?? "";
+  const currentUserName = getUserDisplayName(clerkUser);
+  const currentUserEmail =
+    clerkUser?.primaryEmailAddress?.emailAddress ??
+    `${currentUserId || "user"}@clerk.local`;
+  const currentUserHandle = getUserHandle(clerkUser);
+  const currentUserInitials = getMemberInitials(currentUserName);
+  const currentAccount: AccountSwitcherAccount | null = user
+    ? {
+        userId: user.id,
+        sessionId: clerk.session?.id,
+        name: currentUserName,
+        email: currentUserEmail,
+        imageUrl: user.imageUrl,
+      }
+    : null;
   const boardId = propBoardId || (params?.id as string) || "";
   const trpcUtils = api.useUtils();
   const recentBoardsQuery = api.boards.list.useQuery();
@@ -258,12 +1499,18 @@ export default function HomePage({
     { id: boardId },
     { enabled: Boolean(boardId) }
   );
+  const archivedInboxQuery = api.boards.getArchivedInbox.useQuery(
+    { id: boardId },
+    { enabled: Boolean(boardId) }
+  );
   const createBoardMutation = api.boards.create.useMutation();
   const renameBoardMutation = api.boards.rename.useMutation();
   const deleteBoardMutation = api.boards.delete.useMutation();
   const toggleBoardStarMutation = api.boards.toggleStar.useMutation();
   const addBoardMemberMutation = api.boards.addMember.useMutation();
   const removeBoardMemberMutation = api.boards.removeMember.useMutation();
+  const createBoardInviteLinkMutation = api.boards.createInviteLink.useMutation();
+  const revokeBoardInviteLinkMutation = api.boards.revokeInviteLink.useMutation();
   const createCardMutation = api.cards.create.useMutation();
   const updateCardMutation = api.cards.update.useMutation();
   const deleteCardMutation = api.cards.delete.useMutation();
@@ -277,7 +1524,7 @@ export default function HomePage({
   const createListMutation = api.lists.create.useMutation();
   const notificationsQuery = api.notifications.list.useQuery({
     userId: currentUserId,
-  });
+  }, { enabled: Boolean(currentUserId) });
   const createNotificationMutation = api.notifications.create.useMutation();
   const markNotificationReadMutation = api.notifications.markRead.useMutation();
   const markAllNotificationsReadMutation =
@@ -285,23 +1532,59 @@ export default function HomePage({
   const deleteNotificationMutation = api.notifications.delete.useMutation();
   const integrationsQuery = api.integrations.list.useQuery({
     userId: currentUserId,
-  });
+  }, { enabled: Boolean(currentUserId) });
   const connectIntegrationMutation = api.integrations.connect.useMutation();
   const disconnectIntegrationMutation =
     api.integrations.disconnect.useMutation();
+  const workspacesQuery = api.workspaces.list.useQuery();
+  const createWorkspaceMutation = api.workspaces.create.useMutation();
   
   const [inboxCards, setInboxCards] = useState<Card[]>([]);
   const [inboxListId, setInboxListId] = useState<string | null>(null);
 
   const [showInboxCardInput, setShowInboxCardInput] = useState(false);
 
+  const [showInboxMenu, setShowInboxMenu] = useState(false);
+
+  const [activeInboxSubmenu, setActiveInboxSubmenu] = useState<
+    "sort" | "addFrom" | null
+  >(null);
+
+  const [showArchivedInbox, setShowArchivedInbox] = useState(false);
+
+  const [showInboxBackgroundPicker, setShowInboxBackgroundPicker] =
+    useState(false);
+
+  const [showInboxSettings, setShowInboxSettings] = useState(false);
+
+  const [activeInboxAddFromDialog, setActiveInboxAddFromDialog] = useState<
+    "email" | "webpages" | "slack" | "teams" | null
+  >(null);
+
+  const [archivedInboxSearch, setArchivedInboxSearch] = useState("");
+
+  const [inboxBackgroundColor, setInboxBackgroundColor] = useState("#183153");
+
+  const [boardBackgroundSelection, setBoardBackgroundSelection] =
+    useState<BoardBackgroundSelection>({ kind: "default" });
+
+  const inboxMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const inboxMenuButtonRef = useRef<HTMLButtonElement | null>(null);
+
   const [showConsolidatePanel, setShowConsolidatePanel] = useState(false);
+
+  const [hasRestoredConsolidatePanel, setHasRestoredConsolidatePanel] =
+    useState(false);
 
   const [inboxTitle, setInboxTitle] = useState(initialBoardTitle || "");
 
   const [boardTitle, setBoardTitle] = useState(initialBoardTitle || "My Trello board");
 
   const [showBoardActions, setShowBoardActions] = useState(false);
+
+  const [showBoardBackgroundDrawer, setShowBoardBackgroundDrawer] =
+    useState(false);
 
   const [showRenameBoard, setShowRenameBoard] = useState(false);
 
@@ -312,6 +1595,10 @@ export default function HomePage({
   const [isDeletingBoard, setIsDeletingBoard] = useState(false);
 
   const [darkMode, setDarkMode] = useState(true);
+
+  const [themePreference, setThemePreference] = useState<
+    "light" | "dark" | "system"
+  >("dark");
 
   const [activeView, setActiveView] = useState<"inbox" | "planner" | "board" | "switch">("planner");
 
@@ -332,6 +1619,23 @@ export default function HomePage({
   const [boardMemberError, setBoardMemberError] = useState("");
 
   const [shareMemberName, setShareMemberName] = useState("");
+
+  const [shareInviteRole, setShareInviteRole] = useState<ShareRole>("member");
+
+  const [shareLinkPermission, setShareLinkPermission] =
+    useState<ShareRole>("member");
+
+  const [shareInviteToken, setShareInviteToken] = useState<string | null>(null);
+
+  const [shareMembers, setShareMembers] = useState<ShareBoardMember[]>([]);
+
+  const [shareJoinRequests, setShareJoinRequests] = useState<ShareJoinRequest[]>([]);
+
+  const [shareActiveTab, setShareActiveTab] = useState<"members" | "requests">(
+    "members"
+  );
+
+  const [shareToast, setShareToast] = useState("");
 
   const [shareSearchResults, setShareSearchResults] = useState<UserSearchResponse[]>([]);
 
@@ -371,9 +1675,204 @@ export default function HomePage({
     window.localStorage.setItem("activeView", activeView);
   }, [activeView, hasRestoredActiveView]);
 
+  useEffect(() => {
+    const storedBackground = window.localStorage.getItem(
+      BOARD_BACKGROUND_STORAGE_KEY
+    ) ?? window.localStorage.getItem("trello-board-background");
+
+    if (!storedBackground) return;
+
+    try {
+      const parsed = JSON.parse(storedBackground) as BoardBackgroundSelection;
+
+      if (
+        parsed.kind === "default" ||
+        (parsed.kind === "color" && typeof parsed.value === "string") ||
+        (parsed.kind === "image" && typeof parsed.value === "string")
+      ) {
+        setBoardBackgroundSelection(parsed);
+      }
+    } catch {
+      window.localStorage.removeItem(BOARD_BACKGROUND_STORAGE_KEY);
+    }
+  }, []);
+
+  useEffect(() => {
+    const storedCollapsed = window.localStorage.getItem(
+      "trello-inbox-collapsed"
+    );
+
+    setShowConsolidatePanel(storedCollapsed === "false");
+    setHasRestoredConsolidatePanel(true);
+  }, []);
+
+  useEffect(() => {
+    if (!hasRestoredConsolidatePanel) return;
+    window.localStorage.setItem(
+      "trello-inbox-collapsed",
+      String(!showConsolidatePanel)
+    );
+  }, [hasRestoredConsolidatePanel, showConsolidatePanel]);
+
+  useEffect(() => {
+    if (!showInboxMenu) return;
+
+    const closeOnOutsideClick = (event: globalThis.MouseEvent) => {
+      const target = event.target as Node;
+
+      if (
+        inboxMenuRef.current?.contains(target) ||
+        inboxMenuButtonRef.current?.contains(target)
+      ) {
+        return;
+      }
+
+      setShowInboxMenu(false);
+      setActiveInboxSubmenu(null);
+    };
+
+    const closeOnEscape = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+
+      setShowInboxMenu(false);
+      setActiveInboxSubmenu(null);
+    };
+
+    document.addEventListener("mousedown", closeOnOutsideClick);
+    document.addEventListener("keydown", closeOnEscape);
+
+    return () => {
+      document.removeEventListener("mousedown", closeOnOutsideClick);
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [showInboxMenu]);
+
+  const [boardLabels, setBoardLabels] = useState<BoardLabel[]>([]);
+
+  const [boardMembers, setBoardMembers] = useState<BoardMemberResponse[]>([]);
+
+  const shareStorageKey = boardId ? `trello-share-settings:${boardId}` : "";
+
+  const appBaseUrl =
+    process.env.NEXT_PUBLIC_APP_URL?.replace(/\/$/, "") ??
+    "http://localhost:3000";
+
+  const shareLink =
+    boardId && shareInviteToken
+      ? `${appBaseUrl}/board/${boardId}?invite=${shareInviteToken}`
+      : "";
+
+  const showShareToast = (message: string) => {
+    setShareToast(message);
+    window.setTimeout(() => setShareToast(""), 2200);
+  };
+
+  const normalizeShareRole = (role?: string | null): ShareRole => {
+    if (role === "admin" || role === "observer") return role;
+    return "member";
+  };
+
+  const getUsernameFromText = (name: string, fallback: string) =>
+    (name || fallback)
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "")
+      .slice(0, 24) || "member";
+
+  const realBoardMembersAsShareMembers = boardMembers.map((member) => ({
+    id: member.userId,
+    name: member.user.name ?? member.user.email ?? "Unnamed member",
+    username: getUsernameFromText(
+      member.user.name ?? "",
+      member.user.email ?? member.userId
+    ),
+    role: normalizeShareRole(member.role),
+    isCurrentUser: member.userId === currentUserId,
+    subtitle:
+      member.userId === currentUserId
+        ? "Workspace admin"
+        : member.role === "admin"
+          ? "Workspace admin"
+          : "Board member",
+  }));
+
+  useEffect(() => {
+    if (!boardId) return;
+
+    const storedShareSettings = window.localStorage.getItem(shareStorageKey);
+
+    if (storedShareSettings) {
+      try {
+        const parsed = JSON.parse(storedShareSettings) as ShareSettings;
+
+        setShareInviteToken(parsed.inviteToken);
+        setShareLinkPermission(parsed.permission ?? "member");
+        setShareMembers(parsed.members ?? []);
+        setShareJoinRequests(parsed.joinRequests ?? []);
+        return;
+      } catch {
+        window.localStorage.removeItem(shareStorageKey);
+      }
+    }
+
+    setShareInviteToken(null);
+    setShareLinkPermission("member");
+    setShareMembers(realBoardMembersAsShareMembers);
+    setShareJoinRequests([
+      {
+        id: "sample-join-request",
+        name: "Rahul Jain",
+        username: "rahuljain",
+      },
+    ]);
+  }, [boardId]);
+
+  useEffect(() => {
+    if (!boardId || shareMembers.length > 0 || boardMembers.length === 0) return;
+    setShareMembers(realBoardMembersAsShareMembers);
+  }, [boardId, boardMembers, shareMembers.length]);
+
+  useEffect(() => {
+    if (!boardId || !shareStorageKey) return;
+
+    const settings: ShareSettings = {
+      boardId,
+      inviteToken: shareInviteToken,
+      permission: shareLinkPermission,
+      members: shareMembers,
+      joinRequests: shareJoinRequests,
+    };
+
+    window.localStorage.setItem(shareStorageKey, JSON.stringify(settings));
+  }, [
+    boardId,
+    shareStorageKey,
+    shareInviteToken,
+    shareLinkPermission,
+    shareMembers,
+    shareJoinRequests,
+  ]);
+
   const [showFilter, setShowFilter] = useState(false);
 
   const [showProfileMenu, setShowProfileMenu] = useState(false);
+
+  const [showThemeSelector, setShowThemeSelector] = useState(false);
+
+  const [showKeyboardShortcuts, setShowKeyboardShortcuts] = useState(false);
+
+  const [keyboardShortcutsEnabled, setKeyboardShortcutsEnabled] =
+    useState(true);
+
+  const [activeProfileModal, setActiveProfileModal] = useState<
+    "edit" | "activity" | null
+  >(null);
+
+  const [profileDraftName, setProfileDraftName] = useState("");
+
+  const [profileDraftBio, setProfileDraftBio] = useState("");
+
+  const [activeTodoProvider, setActiveTodoProvider] =
+    useState<TodoProvider | null>(null);
 
   const [showSupportMenu, setShowSupportMenu] = useState(false);
 
@@ -399,6 +1898,12 @@ export default function HomePage({
 
   const [showAccountMenu, setShowAccountMenu] = useState(false);
 
+  const [showAccountSwitcher, setShowAccountSwitcher] = useState(false);
+
+  const [accountHistory, setAccountHistory] = useState<
+    AccountSwitcherAccount[]
+  >([]);
+
   const [showSearchMenu, setShowSearchMenu] = useState(false);
 
   const [searchQuery, setSearchQuery] = useState("");
@@ -415,7 +1920,36 @@ export default function HomePage({
 
   const [isCreatingBoard, setIsCreatingBoard] = useState(false);
 
-  const [filterKeyword, setFilterKeyword] = useState("");
+  const [workspaceFlowStep, setWorkspaceFlowStep] = useState<
+    "create" | "dashboard" | null
+  >(null);
+
+  const [workspaceName, setWorkspaceName] = useState("");
+
+  const [workspaceType, setWorkspaceType] = useState("");
+
+  const [workspaceDescription, setWorkspaceDescription] = useState("");
+
+  const [selectedWorkspace, setSelectedWorkspace] =
+    useState<WorkspaceResponse | null>(null);
+
+  const [showWorkspaceTypeOptions, setShowWorkspaceTypeOptions] =
+    useState(false);
+
+  const [workspaceBoardTitle, setWorkspaceBoardTitle] = useState("");
+
+  const [showWorkspaceBoardModal, setShowWorkspaceBoardModal] = useState(false);
+
+  const [workspaceSearch, setWorkspaceSearch] = useState("");
+
+  const workspaceOptions: WorkspaceResponse[] =
+    workspacesQuery.data ?? (selectedWorkspace ? [selectedWorkspace] : []);
+
+  const workspaceBoards: WorkspaceBoard[] = selectedWorkspace?.boards ?? [];
+
+  const [workspaceSort, setWorkspaceSort] = useState("Most recently active");
+
+  const [filters, setFilters] = useState<FilterState>(initialFilters);
 
   const [searchLabel, setSearchLabel] = useState("");
 
@@ -430,10 +1964,6 @@ export default function HomePage({
   const [selectedLabelColor, setSelectedLabelColor] = useState("#3498DB");
 
   const [showLabels, setShowLabels] = useState(false);
-
-  const [boardLabels, setBoardLabels] = useState<BoardLabel[]>([]);
-
-  const [boardMembers, setBoardMembers] = useState<BoardMemberResponse[]>([]);
 
   const [memberSearch, setMemberSearch] = useState("");
 
@@ -462,6 +1992,7 @@ export default function HomePage({
   );
 
   const refreshNotifications = async () => {
+    if (!currentUserId) return;
     await trpcUtils.notifications.list.invalidate({ userId: currentUserId });
   };
 
@@ -476,6 +2007,8 @@ export default function HomePage({
   };
 
   const markAllNotificationsRead = async () => {
+    if (!currentUserId) return;
+
     try {
       await markAllNotificationsReadMutation.mutateAsync({
         userId: currentUserId,
@@ -500,6 +2033,8 @@ export default function HomePage({
   const toggleIntegrationConnection = async (
     integration: IntegrationResponse
   ) => {
+    if (!currentUserId) return;
+
     try {
       if (integration.isConnected) {
         await disconnectIntegrationMutation.mutateAsync({
@@ -518,6 +2053,244 @@ export default function HomePage({
       console.error("[integration-toggle] failed", error);
       alert("Failed to update integration");
     }
+  };
+
+  const activeIntegration =
+    activeTodoProvider && activeTodoProvider !== "mobile"
+      ? integrations.find(
+          (integration) => integration.provider === activeTodoProvider
+        )
+      : null;
+
+  const handleConsolidateProviderClick = (provider: IntegrationProvider) => {
+    if (provider === "gmail") {
+      window.open("https://mail.google.com", "_blank", "noopener,noreferrer");
+      return;
+    }
+
+    if (provider === "microsoft") {
+      window.open(
+        "https://teams.microsoft.com",
+        "_blank",
+        "noopener,noreferrer"
+      );
+      return;
+    }
+
+    setActiveTodoProvider(provider);
+  };
+
+  const handleBoardBackgroundSelect = (
+    selection: BoardBackgroundSelection
+  ) => {
+    setBoardBackgroundSelection(selection);
+
+    try {
+      if (selection.kind === "default") {
+        window.localStorage.removeItem(BOARD_BACKGROUND_STORAGE_KEY);
+      } else {
+        window.localStorage.setItem(
+          BOARD_BACKGROUND_STORAGE_KEY,
+          JSON.stringify(selection)
+        );
+      }
+    } catch {
+      alert(
+        "That image is too large to save in this browser. The background was applied for now, but it may not persist after refresh."
+      );
+    }
+  };
+
+  const boardBackgroundStyle = getBoardBackgroundStyle(
+    boardBackgroundSelection
+  );
+
+  const closeInboxMenu = () => {
+    setShowInboxMenu(false);
+    setActiveInboxSubmenu(null);
+  };
+
+  const sortInboxCards = (
+    sortKey: "newest" | "oldest" | "alphabetical"
+  ) => {
+    setInboxCards((currentCards) => {
+      const sortedCards = [...currentCards];
+
+      if (sortKey === "newest" || sortKey === "oldest") {
+        sortedCards.sort((firstCard, secondCard) => {
+          const firstTime = firstCard.createdAt
+            ? new Date(firstCard.createdAt).getTime()
+            : 0;
+          const secondTime = secondCard.createdAt
+            ? new Date(secondCard.createdAt).getTime()
+            : 0;
+
+          return sortKey === "newest"
+            ? secondTime - firstTime
+            : firstTime - secondTime;
+        });
+      }
+
+      if (sortKey === "alphabetical") {
+        sortedCards.sort((firstCard, secondCard) =>
+          firstCard.title.localeCompare(secondCard.title)
+        );
+      }
+
+      return sortedCards;
+    });
+
+    closeInboxMenu();
+  };
+
+  const openInboxAddFrom = (provider: "slack" | "chrome" | "email" | "teams") => {
+    closeInboxMenu();
+
+    if (provider === "slack") {
+      setActiveInboxAddFromDialog("slack");
+      return;
+    }
+
+    if (provider === "chrome") {
+      setActiveInboxAddFromDialog("webpages");
+      return;
+    }
+
+    if (provider === "email") {
+      setActiveInboxAddFromDialog("email");
+      return;
+    }
+
+    setActiveInboxAddFromDialog("teams");
+  };
+
+  const restoreArchivedInboxCard = async (cardId: string) => {
+    try {
+      await updateCardMutation.mutateAsync({ id: cardId, isArchived: false });
+      await Promise.all([
+        fetchInbox(boardId),
+        archivedInboxQuery.refetch(),
+      ]);
+    } catch (error) {
+      console.error("Failed to restore archived Inbox card:", error);
+      alert("Failed to restore card. Please try again.");
+    }
+  };
+
+  const deleteArchivedInboxCard = async (cardId: string) => {
+    if (!confirm("Delete this archived card permanently?")) return;
+
+    try {
+      await deleteCardMutation.mutateAsync({ id: cardId });
+      await archivedInboxQuery.refetch();
+    } catch (error) {
+      console.error("Failed to delete archived Inbox card:", error);
+      alert("Failed to delete card. Please try again.");
+    }
+  };
+
+  useEffect(() => {
+    setAccountHistory(readAccountHistory());
+  }, []);
+
+  useEffect(() => {
+    if (!currentAccount) return;
+
+    setAccountHistory((current) => {
+      const next = upsertAccountHistory(current, currentAccount);
+      writeAccountHistory(next);
+      return next;
+    });
+  }, [
+    currentAccount?.email,
+    currentAccount?.imageUrl,
+    currentAccount?.name,
+    currentAccount?.sessionId,
+    currentAccount?.userId,
+  ]);
+
+  const clerkSessionAccounts: AccountSwitcherAccount[] = sessionList.isLoaded
+    ? sessionList.sessions.reduce<AccountSwitcherAccount[]>((accounts, session) => {
+          const sessionUser = session.user;
+          if (!sessionUser) return accounts;
+
+          accounts.push({
+            userId: sessionUser.id,
+            sessionId: session.id,
+            name: getUserDisplayName(sessionUser),
+            email:
+              sessionUser.primaryEmailAddress?.emailAddress ??
+              `${sessionUser.id}@clerk.local`,
+            imageUrl: sessionUser.imageUrl,
+          });
+
+          return accounts;
+        }, [])
+    : [];
+
+  const accountSwitcherAccounts = [
+    ...clerkSessionAccounts,
+    ...accountHistory.filter(
+      (historyAccount) =>
+        !clerkSessionAccounts.some(
+          (sessionAccount) => sessionAccount.userId === historyAccount.userId
+        )
+    ),
+  ];
+
+  const openAddAnotherAccount = (email?: string) => {
+    setShowAccountSwitcher(false);
+    setShowAccountMenu(false);
+    clerk.openSignIn({
+      initialValues: email ? { emailAddress: email } : undefined,
+    });
+  };
+
+  const selectAccount = async (account: AccountSwitcherAccount) => {
+    if (account.userId === currentUserId) {
+      setShowAccountSwitcher(false);
+      setShowAccountMenu(false);
+      return;
+    }
+
+    if (account.sessionId && sessionList.isLoaded) {
+      await sessionList.setActive({
+        session: account.sessionId,
+        redirectUrl: typeof window !== "undefined" ? window.location.href : "/",
+      });
+      setShowAccountSwitcher(false);
+      setShowAccountMenu(false);
+      return;
+    }
+
+    openAddAnotherAccount(account.email);
+  };
+
+  const openProfileEditModal = () => {
+    setProfileDraftName(currentUserName);
+    setProfileDraftBio("Trello workspace member");
+    setActiveProfileModal("edit");
+    setShowProfileMenu(false);
+  };
+
+  const openMemberActivityModal = () => {
+    setActiveProfileModal("activity");
+    setShowProfileMenu(false);
+  };
+
+  const selectThemePreference = (preference: "light" | "dark" | "system") => {
+    setThemePreference(preference);
+
+    if (preference === "system") {
+      const prefersDark =
+        typeof window !== "undefined"
+          ? window.matchMedia("(prefers-color-scheme: dark)").matches
+          : true;
+      setDarkMode(prefersDark);
+      return;
+    }
+
+    setDarkMode(preference === "dark");
   };
 
   const [selectedColumn, setSelectedColumn] = useState("");
@@ -541,6 +2314,44 @@ export default function HomePage({
   const [isPostingComment, setIsPostingComment] = useState(false);
 
  const [boardData, setBoardData] = useState<Column[]>([]);
+
+  const activeFilterCount = getActiveFilterCount(filters);
+
+  const hasActiveFilters = activeFilterCount > 0;
+
+  const labelFilterOptions = [
+    { label: "Green", value: "#2E8B57", color: "#2E8B57" },
+    { label: "Yellow", value: "#B8860B", color: "#B8860B" },
+    { label: "Orange", value: "#CC5500", color: "#CC5500" },
+  ];
+
+  const visibleBoardData = hasActiveFilters
+    ? boardData.map((column) => ({
+        ...column,
+        cards: column.cards.filter((card) =>
+          cardMatchesFilters(card, filters, currentUserId)
+        ),
+      }))
+    : boardData;
+
+  const visibleCardCount = visibleBoardData.reduce(
+    (total, column) => total + column.cards.length,
+    0
+  );
+
+  const updateFilterKeyword = (keyword: string) => {
+    setFilters((currentFilters) => ({ ...currentFilters, keyword }));
+  };
+
+  const toggleFilter = (
+    group: "members" | "status" | "dueDate" | "labels" | "activity",
+    value: string
+  ) => {
+    setFilters((currentFilters) => ({
+      ...currentFilters,
+      [group]: toggleFilterValue(currentFilters[group], value),
+    }));
+  };
 
   const [collapsedColumns, setCollapsedColumns] = useState<number[]>([]);
 
@@ -796,6 +2607,120 @@ export default function HomePage({
     }
   };
 
+  const addLocalShareMember = () => {
+    const input = shareMemberName.trim();
+    if (!input) return;
+
+    const emailLike = input.includes("@");
+    const name = emailLike ? input.split("@")[0] ?? input : input;
+    const id = `local-${input.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
+
+    setShareMembers((currentMembers) => {
+      const alreadyExists = currentMembers.some(
+        (member) =>
+          member.id === id ||
+          member.username.toLowerCase() === getUsernameFromText(name, input) ||
+          member.name.toLowerCase() === input.toLowerCase()
+      );
+
+      if (alreadyExists) {
+        showShareToast("User is already invited or a member");
+        return currentMembers;
+      }
+
+      return [
+        ...currentMembers,
+        {
+          id,
+          name,
+          username: getUsernameFromText(name, input),
+          role: shareInviteRole,
+          subtitle: "Board member",
+        },
+      ];
+    });
+
+    setShareMemberName("");
+    showShareToast("Invite sent successfully");
+  };
+
+  const handleShareInvite = () => {
+    if (!shareMemberName.trim()) return;
+    addLocalShareMember();
+  };
+
+  const updateShareMemberRole = (memberId: string, role: ShareRole) => {
+    setShareMembers((currentMembers) =>
+      currentMembers.map((member) =>
+        member.id === memberId ? { ...member, role } : member
+      )
+    );
+  };
+
+  const copyShareLink = async () => {
+    if (!boardId) return;
+
+    try {
+      const inviteLink = await createBoardInviteLinkMutation.mutateAsync({
+        id: boardId,
+        role: shareLinkPermission,
+      });
+      const token = inviteLink.token;
+      const link = `${appBaseUrl}/board/${boardId}?invite=${token}`;
+
+      setShareInviteToken(token);
+      await navigator.clipboard.writeText(link);
+      showShareToast(
+        appBaseUrl.includes("localhost")
+          ? "Local invite link copied. It only works on this machine."
+          : "Link copied to clipboard"
+      );
+    } catch (error) {
+      console.error("copyShareLink error:", error);
+      showShareToast("Could not copy link. Try again.");
+    }
+  };
+
+  const deleteShareLink = async () => {
+    if (boardId && shareInviteToken) {
+      try {
+        await revokeBoardInviteLinkMutation.mutateAsync({
+          id: boardId,
+          token: shareInviteToken,
+        });
+      } catch (error) {
+        console.error("deleteShareLink error:", error);
+      }
+    }
+
+    setShareInviteToken(null);
+    showShareToast("Invite link revoked");
+  };
+
+  const approveJoinRequest = (request: ShareJoinRequest) => {
+    setShareMembers((currentMembers) => [
+      ...currentMembers,
+      {
+        id: request.id,
+        name: request.name,
+        username: request.username,
+        role: shareLinkPermission,
+        subtitle: "Joined by request",
+      },
+    ]);
+    setShareJoinRequests((currentRequests) =>
+      currentRequests.filter((item) => item.id !== request.id)
+    );
+    showShareToast("Join request approved");
+  };
+
+  const rejectJoinRequest = (requestId: string) => {
+    setShareJoinRequests((currentRequests) =>
+      currentRequests.filter((item) => item.id !== requestId)
+    );
+    showShareToast("Join request rejected");
+  };
+
   const fetchRecentBoards = async () => {
     try {
       const result = await recentBoardsQuery.refetch();
@@ -832,8 +2757,12 @@ export default function HomePage({
     return refreshedOwnerId;
   };
 
-  const createBoard = async () => {
-    const title = newBoardTitle.trim();
+  const createBoard = async (options?: {
+    title?: string;
+    workspaceId?: string;
+    afterCreate?: () => void;
+  }) => {
+    const title = (options?.title ?? newBoardTitle).trim();
 
     if (!title || isCreatingBoard) return;
 
@@ -844,11 +2773,17 @@ export default function HomePage({
       const createdBoard = await createBoardMutation.mutateAsync({
         title,
         ownerId,
+        workspaceId: options?.workspaceId,
       });
 
+      options?.afterCreate?.();
       setCreatePanel(null);
       setNewBoardTitle("");
+      setWorkspaceBoardTitle("");
+      setShowWorkspaceBoardModal(false);
+      setWorkspaceFlowStep(null);
       setActiveView("planner");
+      await trpcUtils.workspaces.list.invalidate();
       await trpcUtils.boards.list.invalidate();
       await fetchRecentBoards();
       router.refresh();
@@ -862,6 +2797,31 @@ export default function HomePage({
       );
     } finally {
       setIsCreatingBoard(false);
+    }
+  };
+
+  const createWorkspace = async () => {
+    const name = workspaceName.trim();
+
+    if (!name || createWorkspaceMutation.isPending) return;
+
+    try {
+      const workspace = await createWorkspaceMutation.mutateAsync({
+        name,
+        type: workspaceType || "Other",
+        description: workspaceDescription.trim() || undefined,
+      });
+
+      setSelectedWorkspace(workspace);
+      setWorkspaceFlowStep("dashboard");
+      await trpcUtils.workspaces.list.invalidate();
+    } catch (error) {
+      console.error("createWorkspace error:", error);
+      alert(
+        error instanceof Error
+          ? error.message
+          : "Failed to create workspace. Please try again."
+      );
     }
   };
 
@@ -1261,8 +3221,20 @@ export default function HomePage({
       !boardDetailsQuery.data
     ) {
       try {
-        console.log("[HomePage] using server-provided initialBoardData:", initialBoardData.map((l) => ({ id: l.id, title: l.title, cards: (l.cards || []).map((c: any) => ({ id: c.id, title: c.title, descriptionLength: (c.description ?? "").length, descriptionPreview: (c.description ?? "").slice(0, 80) })) })));
-      } catch (err) {
+        console.log(
+          "[HomePage] using server-provided initialBoardData:",
+          initialBoardData.map((l) => ({
+            id: l.id,
+            title: l.title,
+            cards: (l.cards || []).map((c: Card) => ({
+              id: c.id,
+              title: c.title,
+              descriptionLength: (c.description ?? "").length,
+              descriptionPreview: (c.description ?? "").slice(0, 80),
+            })),
+          }))
+        );
+      } catch (err: unknown) {
         console.error("[HomePage] failed to log initialBoardData:", err);
       }
       setBoardData(initialBoardData);
@@ -2057,12 +4029,12 @@ export default function HomePage({
       <div
         className={`
 
-                h-14
+                h-16
                 border-b
                 flex
                 items-center
                 justify-between
-                px-4
+                px-5
                 transition-all
                 duration-300
 
@@ -2075,20 +4047,20 @@ export default function HomePage({
       >
 
         {/* Left */}
-        <div className="flex items-center gap-4">
+        <div className="flex shrink-0 items-center gap-4">
 
-          <span className="text-gray-400 text-xl">
+          <span className="text-gray-400 text-2xl leading-none">
             ⠿
           </span>
 
-          <div className="w-10 h-8 bg-[#0C66E4] rounded-sm flex items-center justify-center text-white font-bold text-xs">
+          <div className="flex h-10 w-10 items-center justify-center rounded-md bg-[#0C66E4] text-sm font-bold text-white">
             ▌▌
           </div>
 
         </div>
 
         {/* Search */}
-        <div className="relative flex-1 mx-6">
+        <div className="relative mx-6 min-w-0 flex-1 lg:min-w-[900px] xl:max-w-[1100px]">
           <div className="relative">
             <span className="pointer-events-none absolute left-4 top-1/2 -translate-y-1/2 text-xl text-gray-300">
               ⌕
@@ -2102,7 +4074,7 @@ export default function HomePage({
                 setShowSearchMenu(true);
               }}
               placeholder="Search Trello"
-              className="w-full bg-[#22272B] border border-[#85B8FF] rounded-lg px-12 py-2 text-white placeholder:text-gray-400 outline-none"
+              className="h-12 w-full rounded-lg border border-[#85B8FF] bg-[#22272B] px-12 text-lg text-white outline-none placeholder:text-gray-400"
             />
           </div>
 
@@ -2164,16 +4136,18 @@ export default function HomePage({
         </div>
 
         {/* Right */}
-        <div className="flex items-center gap-4">
+        <div className="flex shrink-0 items-center gap-3">
           <button
             onClick={() => setDarkMode(!darkMode)}
             className="
+                    h-12
                     px-4
-                    py-2
                     rounded-xl
                     bg-[#2C333A]
                     hover:bg-[#3B444D]
                     transition
+                    text-base
+                    font-semibold
                   "
           >
             {darkMode ? "☀️ Light" : "🌙 Dark"}
@@ -2183,7 +4157,7 @@ export default function HomePage({
             <button
               type="button"
               onClick={() => setShowCreateMenu(!showCreateMenu)}
-              className="bg-[#579DFF] text-black px-6 py-3 rounded-xl font-medium"
+              className="h-12 rounded-xl bg-[#579DFF] px-7 text-lg font-medium text-black"
             >
               Create
             </button>
@@ -2232,7 +4206,7 @@ export default function HomePage({
             )}
           </div>
 
-          <button className="bg-[#C97CFF] text-black px-5 py-2 rounded-xl font-medium">
+          <button className="hidden">
             ✨ 11 days left
           </button>
 
@@ -2240,7 +4214,7 @@ export default function HomePage({
             <button
               type="button"
               onClick={() => setShowSupportMenu(!showSupportMenu)}
-              className="relative rounded-lg bg-[#173B6D] px-3 py-2 text-xl text-[#579DFF] ring-1 ring-[#579DFF] hover:bg-[#214B82]"
+              className="relative flex h-11 w-11 items-center justify-center rounded-lg bg-[#173B6D] text-xl text-[#579DFF] ring-1 ring-[#579DFF] hover:bg-[#214B82]"
               aria-label="Open support menu"
             >
               📢
@@ -2268,7 +4242,7 @@ export default function HomePage({
             <button
               type="button"
               onClick={() => setShowNotifications(!showNotifications)}
-              className="relative rounded-lg bg-[#173B6D] px-3 py-2 text-xl text-[#579DFF] ring-1 ring-[#579DFF] hover:bg-[#214B82]"
+              className="relative flex h-11 w-11 items-center justify-center rounded-lg bg-[#173B6D] text-xl text-[#579DFF] ring-1 ring-[#579DFF] hover:bg-[#214B82]"
               aria-label="Open notifications"
             >
               🔔
@@ -2308,7 +4282,9 @@ export default function HomePage({
                     </button>
                     <button
                       type="button"
-                      onClick={() => void markAllNotificationsRead()}
+                      onClick={async () => {
+                        await markAllNotificationsRead();
+                      }}
                       disabled={
                         unreadNotificationsCount === 0 ||
                         markAllNotificationsReadMutation.isPending
@@ -2347,7 +4323,9 @@ export default function HomePage({
                           </div>
                           <button
                             type="button"
-                            onClick={() => void removeNotification(notification.id)}
+                            onClick={async () => {
+                              await removeNotification(notification.id);
+                            }}
                             className="text-xl leading-none text-[#AEB0B6] hover:text-white"
                             aria-label="Delete notification"
                           >
@@ -2357,10 +4335,10 @@ export default function HomePage({
 
                         {!notification.isRead && (
                           <button
-                            type="button"
-                            onClick={() =>
-                              void markNotificationRead(notification.id)
-                            }
+                              type="button"
+                              onClick={async () => {
+                                await markNotificationRead(notification.id);
+                              }}
                             className="mt-3 rounded-md bg-[#3B444D] px-3 py-1 text-sm font-semibold text-[#D5D6DA] hover:bg-[#4C5663]"
                           >
                             Mark read
@@ -2392,20 +4370,28 @@ export default function HomePage({
               </div>
             )}
           </div>
-          <span className="text-gray-300 text-xl">❔</span>
+          <span className="flex h-11 w-11 items-center justify-center rounded-lg text-2xl text-gray-300">
+            ❔
+          </span>
 
           <div className="relative">
             <button
               type="button"
               onClick={() => setShowAccountMenu(!showAccountMenu)}
-              className="rounded-full focus:outline-none focus:ring-2 focus:ring-[#85B8FF]"
+              className="flex h-11 w-11 items-center justify-center rounded-full focus:outline-none focus:ring-2 focus:ring-[#85B8FF]"
               aria-label="Open account menu"
             >
-              <img
-                src="https://i.pravatar.cc/150?img=32"
-                alt="Manya Kothari account"
-                className="w-10 h-10 rounded-full"
-              />
+              {user?.imageUrl ? (
+                <img
+                  src={user.imageUrl}
+                  alt={`${currentUserName} account`}
+                  className="h-11 w-11 rounded-full object-cover"
+                />
+              ) : (
+                <span className="flex h-11 w-11 items-center justify-center rounded-full bg-[#579DFF] text-sm font-bold text-[#092957]">
+                  {currentUserInitials}
+                </span>
+              )}
             </button>
 
             {showAccountMenu && (
@@ -2416,20 +4402,33 @@ export default function HomePage({
                   </h2>
 
                   <div className="mb-6 flex items-center gap-4">
-                    <img
-                      src="https://i.pravatar.cc/150?img=32"
-                      alt="Manya Kothari"
-                      className="h-14 w-14 rounded-full"
-                    />
+                    {user?.imageUrl ? (
+                      <img
+                        src={user.imageUrl}
+                        alt={currentUserName}
+                        className="h-14 w-14 rounded-full"
+                      />
+                    ) : (
+                      <span className="flex h-14 w-14 items-center justify-center rounded-full bg-[#579DFF] text-lg font-bold text-[#092957]">
+                        {currentUserInitials}
+                      </span>
+                    )}
                     <div>
-                      <p className="text-xl font-semibold">Manya Kothari</p>
+                      <p className="text-xl font-semibold">{currentUserName}</p>
                       <p className="text-base text-[#AEB0B6]">
-                        kotharimanya09@gmail.com
+                        {currentUserEmail}
                       </p>
                     </div>
                   </div>
 
-                  <button className="mb-6 block w-full text-left text-xl hover:text-white">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowAccountMenu(false);
+                      setShowAccountSwitcher(true);
+                    }}
+                    className="mb-6 block w-full text-left text-xl hover:text-white"
+                  >
                     Switch accounts
                   </button>
 
@@ -2451,49 +4450,149 @@ export default function HomePage({
                     Trello
                   </h2>
 
-                  {["Profile and visibility", "Activity", "Cards", "Settings"].map(
-                    (item) => (
+                  {[
+                    { item: "Profile and visibility", href: "/profile-and-visibility" },
+                    { item: "Activity", href: "/activity" },
+                    { item: "Cards", href: "/cards" },
+                    { item: "Settings", href: "/settings" },
+                  ].map(({ item, href }) => (
                       <button
                         key={item}
+                        type="button"
+                        onClick={() => {
+                          if (href === "/profile-and-visibility") {
+                            console.debug(
+                              "[profile-navigation] account menu click fired"
+                            );
+                          }
+                          setShowAccountMenu(false);
+                          router.push(href);
+                        }}
                         className="mb-6 block w-full text-left text-xl hover:text-white"
                       >
                         {item}
                       </button>
-                    )
-                  )}
+                    ))}
 
-                  <div className="mb-6 flex items-center justify-between">
-                    <button className="text-xl hover:text-white">Labs</button>
-                    <span className="rounded-md bg-[#F7B500] px-2 py-1 text-base text-black">
-                      ▣ Labs
-                    </span>
+                  <div className="relative mb-6">
+                    <button
+                      type="button"
+                      onClick={() => setShowThemeSelector(!showThemeSelector)}
+                      className="flex w-full items-center justify-between text-xl hover:text-white"
+                    >
+                      <span>Theme</span>
+                      <span className="text-xl leading-none">{">"}</span>
+                    </button>
+
+                    {showThemeSelector && (
+                      <div className="absolute right-[-12px] top-9 z-[900] w-[260px] overflow-hidden rounded-xl border border-[#3F4654] bg-[#282A2E] py-1 text-[#D5D6DA] shadow-2xl">
+                        {[
+                          { id: "light", label: "Light" },
+                          { id: "dark", label: "Dark" },
+                          { id: "system", label: "Match system" },
+                        ].map((option) => {
+                          const selected = themePreference === option.id;
+
+                          return (
+                            <button
+                              key={option.id}
+                              type="button"
+                              onClick={() =>
+                                selectThemePreference(
+                                  option.id as "light" | "dark" | "system"
+                                )
+                              }
+                              className={`flex w-full items-center gap-3 px-4 py-2 text-left text-xl ${
+                                selected
+                                  ? "border-l-4 border-[#579DFF] bg-[#173B6D] text-[#85B8FF]"
+                                  : "hover:bg-[#33363C]"
+                              }`}
+                            >
+                              <span
+                                className={`h-6 w-6 rounded-full border-2 ${
+                                  selected
+                                    ? "border-[#579DFF] bg-[#579DFF]"
+                                    : "border-[#6D7179]"
+                                }`}
+                              />
+                              <span className="flex h-[54px] w-[74px] items-center justify-center">
+                                <span
+                                  className={`relative h-[44px] w-[64px] rounded-lg shadow-inner ${
+                                    option.id === "dark"
+                                      ? "bg-[#0C1117]"
+                                      : "bg-[#F1F2F4]"
+                                  } ${
+                                    option.id === "system"
+                                      ? "overflow-hidden"
+                                      : ""
+                                  }`}
+                                >
+                                  {option.id === "system" && (
+                                    <span className="absolute inset-0 bg-[linear-gradient(135deg,#F1F2F4_0%,#F1F2F4_49%,#0C1117_50%,#0C1117_100%)]" />
+                                  )}
+                                  <span className="absolute left-2 top-2 h-1.5 w-4 rounded bg-[#D9E1E8]" />
+                                  <span className="absolute right-2 top-2 h-1.5 w-1.5 rounded-full bg-[#D9E1E8]" />
+                                  <span className="absolute bottom-2 left-2 h-6 w-3 rounded bg-[#C8D0D8]" />
+                                  <span className="absolute bottom-2 left-6 h-6 w-3 rounded bg-[#C8D0D8]" />
+                                  <span className="absolute bottom-2 left-10 h-6 w-3 rounded bg-[#C8D0D8]" />
+                                </span>
+                              </span>
+                              <span>{option.label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
-
-                  <button className="mb-6 flex w-full items-center justify-between text-xl hover:text-white">
-                    <span>Theme</span>
-                    <span className="text-3xl leading-none">›</span>
-                  </button>
                 </section>
 
                 <div className="mb-6 h-px bg-[#45484F]" />
 
-                <button className="mb-6 flex w-full items-center gap-5 text-left text-xl hover:text-white">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowAccountMenu(false);
+                    setWorkspaceFlowStep("create");
+                  }}
+                  className="mb-6 flex w-full items-center gap-5 text-left text-xl hover:text-white"
+                >
                   <span className="text-2xl">♧</span>
                   <span>Create Workspace</span>
                 </button>
 
                 <div className="mb-6 h-px bg-[#45484F]" />
 
-                <button className="mb-6 block w-full text-left text-xl hover:text-white">
+                <button
+                  type="button"
+                  onClick={() =>
+                    window.open(
+                      "https://support.atlassian.com/contact?url=https%3A%2F%2Ftrello.com%2Fb%2FYAwHmNau%2Fmy-trello-board",
+                      "_blank",
+                      "noopener,noreferrer"
+                    )
+                  }
+                  className="mb-6 block w-full text-left text-xl hover:text-white"
+                >
                   Help
                 </button>
-                <button className="mb-6 block w-full text-left text-xl hover:text-white">
-                  Shortcuts
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowKeyboardShortcuts(true);
+                    setShowAccountMenu(false);
+                  }}
+                  className="mb-6 block w-full text-left text-xl hover:text-white"
+                >
+                  Keyboard Shortcuts
                 </button>
 
                 <div className="mb-6 h-px bg-[#45484F]" />
 
-                <button className="block w-full text-left text-xl hover:text-white">
+                <button
+                  type="button"
+                  onClick={() => router.push("/logout")}
+                  className="block w-full text-left text-xl hover:text-white"
+                >
                   Log out
                 </button>
               </div>
@@ -2502,6 +4601,121 @@ export default function HomePage({
 
         </div>
       </div>
+
+      {showAccountSwitcher && (
+        <div className="fixed inset-0 z-[1300] flex items-center justify-center bg-[#F7F8FA] px-4 text-[#172B4D]">
+          <div className="absolute bottom-0 left-8 hidden h-56 w-72 rounded-t-[80px] bg-[linear-gradient(135deg,#DCEBFF,#F6D4F4)] opacity-70 lg:block" />
+          <div className="absolute bottom-0 right-8 hidden h-56 w-72 rounded-t-[80px] bg-[linear-gradient(135deg,#FFE0E0,#DDEBFF)] opacity-70 lg:block" />
+
+          <div className="relative w-full max-w-[520px] rounded bg-white px-[60px] py-12 shadow-[0_8px_28px_rgba(9,30,66,0.15)]">
+            <button
+              type="button"
+              onClick={() => setShowAccountSwitcher(false)}
+              className="absolute right-4 top-3 text-2xl text-[#6B778C] hover:text-[#172B4D]"
+              aria-label="Close account selector"
+            >
+              x
+            </button>
+
+            <div className="mb-8 flex items-center justify-center gap-4">
+              <span className="flex h-[58px] w-[58px] items-center justify-center rounded-xl bg-[#0C66E4] text-3xl font-bold text-white">
+                ||
+              </span>
+              <span className="text-[48px] font-light tracking-tight text-[#172B4D]">
+                Trello
+              </span>
+            </div>
+
+            <h2 className="mb-9 text-center text-[22px] font-bold text-[#172B4D]">
+              Choose or add another account
+            </h2>
+
+            <div className="space-y-2">
+              {(accountSwitcherAccounts.length > 0
+                ? accountSwitcherAccounts
+                : currentAccount
+                  ? [currentAccount]
+                  : []
+              ).map((account) => (
+                <button
+                  key={account.userId}
+                  type="button"
+                  onClick={async () => {
+                    await selectAccount(account);
+                  }}
+                  className="flex w-full items-center gap-4 rounded px-4 py-3 text-left hover:bg-[#F1F2F4]"
+                >
+                  {account.imageUrl ? (
+                    <img
+                      src={account.imageUrl}
+                      alt={account.name}
+                      className="h-12 w-12 rounded-full"
+                    />
+                  ) : (
+                    <span className="flex h-12 w-12 items-center justify-center rounded-full bg-[#DFE1E6] text-base font-bold text-[#172B4D]">
+                      {getMemberInitials(account.name)}
+                    </span>
+                  )}
+                  <span className="min-w-0">
+                    <span className="block truncate text-[18px] font-bold text-[#172B4D]">
+                      {account.name}
+                    </span>
+                    <span className="block truncate text-[17px] text-[#172B4D]">
+                      {account.email}
+                    </span>
+                  </span>
+                </button>
+              ))}
+            </div>
+
+            <div className="my-4 h-px bg-[#DFE1E6]" />
+
+            <button
+              type="button"
+              onClick={() => openAddAnotherAccount()}
+              className="flex h-12 w-full items-center justify-center gap-5 rounded border border-[#DFE1E6] text-[18px] font-medium text-[#172B4D] hover:bg-[#F7F8FA]"
+            >
+              <span className="flex h-6 w-6 items-center justify-center rounded-full border-2 border-[#6B778C] text-sm text-[#6B778C]">
+                o
+              </span>
+              Add another account
+            </button>
+
+            <div className="py-7 text-center">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowAccountSwitcher(false);
+                  router.push("/logout");
+                }}
+                className="text-[18px] text-[#0052CC] hover:underline"
+              >
+                Log out
+              </button>
+            </div>
+
+            <div className="h-px bg-[#C1C7D0]" />
+
+            <footer className="pt-7 text-center">
+              <div className="mb-3 text-[30px] font-black tracking-wide text-[#6B778C]">
+                ATLASSIAN
+              </div>
+              <a
+                href="https://support.atlassian.com/atlassian-account/docs/what-is-an-atlassian-account/"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-[14px] text-[#0052CC] underline"
+              >
+                One account
+              </a>
+              <span className="text-[14px] text-[#172B4D]">
+                {" "}
+                for Trello, Jira, Confluence and more.
+              </span>
+            </footer>
+          </div>
+        </div>
+      )}
 
       {createPanel && (
         <div className="fixed inset-0 z-[900] flex items-start justify-center bg-black/20 pt-16">
@@ -2613,7 +4827,9 @@ export default function HomePage({
 
                 <button
                   type="button"
-                  onClick={() => void createBoard()}
+                  onClick={async () => {
+                    await createBoard();
+                  }}
                   disabled={!newBoardTitle.trim() || isCreatingBoard}
                   className="mb-3 h-12 w-full rounded-lg border border-[#45484F] text-xl font-semibold disabled:cursor-not-allowed disabled:text-[#686B72]"
                 >
@@ -2665,7 +4881,7 @@ export default function HomePage({
                     <span
                       className="h-12 w-16 rounded"
                       style={{
-                        background:
+                        backgroundImage:
                           index % 3 === 0
                             ? "linear-gradient(135deg,#7D4E98,#D770B7)"
                             : index % 3 === 1
@@ -2692,8 +4908,447 @@ export default function HomePage({
         </div>
       )}
 
+      {workspaceFlowStep === "create" && (
+        <div className="fixed inset-0 z-[1100] flex bg-[#222428] text-[#D5D6DA]">
+          <button
+            type="button"
+            onClick={() => setWorkspaceFlowStep(null)}
+            className="absolute right-8 top-7 z-20 text-4xl leading-none text-[#AEB0B6] hover:text-white"
+            aria-label="Close workspace creation"
+          >
+            x
+          </button>
+
+          <section className="relative flex w-[54%] items-center justify-center overflow-hidden bg-[#222428]">
+            <div className="w-[520px]">
+              <h1 className="text-3xl font-bold tracking-tight">
+                Let&apos;s build a Workspace
+              </h1>
+              <p className="mt-4 text-xl leading-7 text-[#AEB0B6]">
+                Boost your productivity by making it easier for everyone to
+                access boards in one location.
+              </p>
+
+              <label className="mt-8 block">
+                <span className="mb-2 block text-base font-bold">
+                  Workspace name
+                </span>
+                <input
+                  value={workspaceName}
+                  onChange={(event) => setWorkspaceName(event.target.value)}
+                  placeholder="Taco's Co."
+                  className="h-[50px] w-full rounded-lg border border-[#6D7179] bg-transparent px-4 text-lg text-white outline-none focus:border-[#85B8FF]"
+                />
+                <span className="mt-2 block text-base text-[#AEB0B6]">
+                  This is the name of your company, team or organization.
+                </span>
+              </label>
+
+              <div className="relative mt-6">
+                <span className="mb-2 block text-base font-bold">
+                  Workspace type
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setShowWorkspaceTypeOptions(!showWorkspaceTypeOptions)
+                  }
+                  className="flex h-[50px] w-full items-center justify-between rounded-lg border border-[#6D7179] bg-transparent px-4 text-left text-lg text-[#D5D6DA] focus:border-[#85B8FF]"
+                >
+                  <span>{workspaceType || "Choose..."}</span>
+                  <span>v</span>
+                </button>
+
+                {showWorkspaceTypeOptions && (
+                  <div className="absolute left-0 right-0 top-[80px] z-20 overflow-hidden rounded-md border border-[#3F4654] bg-[#282A2E] shadow-2xl">
+                    {workspaceTypes.map((type) => (
+                      <button
+                        key={type}
+                        type="button"
+                        onClick={() => {
+                          setWorkspaceType(type);
+                          setShowWorkspaceTypeOptions(false);
+                        }}
+                        className={`block w-full px-4 py-2.5 text-left text-lg hover:bg-[#173B6D] ${
+                          workspaceType === type
+                            ? "bg-[#173B6D] text-[#85B8FF]"
+                            : ""
+                        }`}
+                      >
+                        {type}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <label className="mt-6 block">
+                <span className="mb-2 block text-base font-bold">
+                  Workspace description{" "}
+                  <span className="font-normal text-[#AEB0B6]">Optional</span>
+                </span>
+                <textarea
+                  value={workspaceDescription}
+                  onChange={(event) =>
+                    setWorkspaceDescription(event.target.value)
+                  }
+                  placeholder="Our team organizes everything here."
+                  rows={5}
+                  className="w-full resize-none rounded-lg border border-[#6D7179] bg-transparent px-4 py-3 text-lg text-white outline-none focus:border-[#85B8FF]"
+                />
+                <span className="mt-3 block text-base leading-6 text-[#AEB0B6]">
+                  Get your members on board with a few words about your
+                  Workspace.
+                </span>
+              </label>
+
+              <button
+                type="button"
+                onClick={async () => {
+                  await createWorkspace();
+                }}
+                disabled={!workspaceName.trim() || createWorkspaceMutation.isPending}
+                className="mt-6 h-[50px] w-full rounded-lg bg-[#579DFF] text-lg font-bold text-black hover:bg-[#85B8FF] disabled:cursor-not-allowed disabled:bg-[#3A3D44] disabled:text-[#7A7D84]"
+              >
+                Continue
+              </button>
+            </div>
+          </section>
+
+          <section className="relative flex flex-1 items-center justify-center overflow-hidden bg-[#E7F8FB]">
+            <div className="absolute left-[-70px] top-0 h-full w-[150px] rounded-r-[100%] bg-[#222428]" />
+            <div className="relative h-[220px] w-[380px] rounded-lg bg-[linear-gradient(135deg,#16bfd3,#9bd54a)] p-5 shadow-2xl">
+              <div className="mx-auto mb-4 h-5 w-6 rounded border-2 border-white" />
+              <div className="grid h-[160px] grid-cols-3 gap-3">
+                {[0, 1, 2].map((column) => (
+                  <div key={column} className="rounded bg-white/90 p-3">
+                    <div className="mb-3 h-3 w-10 rounded bg-[#D9E1E8]" />
+                    <div className="mb-2 h-8 rounded bg-[#F1F2F4]" />
+                    <div className="mb-2 h-8 rounded bg-[#F1F2F4]" />
+                    <div className="h-16 rounded bg-[#F1F2F4]" />
+                  </div>
+                ))}
+              </div>
+              <span className="absolute -right-12 top-[-36px] text-5xl text-[#8BE0EB]">
+                *
+              </span>
+              <span className="absolute bottom-[-42px] left-10 text-4xl text-[#8BE0EB]">
+                *
+              </span>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {workspaceFlowStep === "dashboard" && selectedWorkspace && (
+        <div className="fixed inset-0 z-[1100] flex bg-[#1D1F24] text-[#D5D6DA]">
+          <button
+            type="button"
+            onClick={() => setWorkspaceFlowStep(null)}
+            className="absolute right-8 top-6 z-20 flex h-12 w-12 items-center justify-center rounded-full border border-[#34383E] text-4xl leading-none text-[#AEB0B6] hover:text-white"
+            aria-label="Close workspace dashboard"
+          >
+            x
+          </button>
+
+          <aside className="w-[390px] shrink-0 bg-[#161A1D] px-10 py-10">
+            <h2 className="mb-7 text-xl font-bold">Personal Settings</h2>
+            <div className="space-y-4 text-xl font-bold">
+              {[
+                { label: "Profile and Visibility", href: "/profile-and-visibility" },
+                { label: "Activity", href: "/activity" },
+                { label: "Cards", href: "/cards" },
+                { label: "Settings", href: "/settings" },
+              ].map((item) => (
+                <button
+                  key={item.label}
+                  type="button"
+                  onClick={() => {
+                    if (item.href === "/profile-and-visibility") {
+                      console.debug(
+                        "[profile-navigation] workspace sidebar click fired"
+                      );
+                      console.debug(
+                        "[profile-navigation] navigating to /profile-and-visibility"
+                      );
+                    }
+                    setWorkspaceFlowStep(null);
+                    router.push(item.href);
+                  }}
+                  className={`block rounded-lg px-3 py-2 text-left hover:text-white ${
+                    item.href === "/profile-and-visibility"
+                      ? "border border-[#579DFF] bg-[#173B6D] text-[#DDEBFF]"
+                      : ""
+                  }`}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="my-10 h-px bg-[#2F3338]" />
+
+            <h2 className="mb-4 text-xl font-bold">Workspace</h2>
+            <select
+              value={selectedWorkspace?.id ?? ""}
+              onChange={(event) => {
+                const workspace = workspaceOptions.find(
+                  (item) => item.id === event.target.value
+                );
+                if (workspace) setSelectedWorkspace(workspace);
+              }}
+              className="mb-5 h-12 w-full rounded-md border border-[#3F4654] bg-[#161A1D] px-3 text-lg font-semibold outline-none"
+            >
+              {workspaceOptions.map((workspace) => (
+                <option key={workspace.id} value={workspace.id}>
+                  {workspace.name}
+                </option>
+              ))}
+            </select>
+
+            <div className="space-y-3 text-xl font-bold">
+              <button className="w-full rounded-lg border border-[#579DFF] bg-[#173B6D] px-4 py-2.5 text-left text-[#DDEBFF]">
+                Boards
+              </button>
+              <button className="block px-4 py-2 hover:text-white">Members</button>
+              <button className="block px-4 py-2 hover:text-white">Settings</button>
+              <button className="block px-4 py-2 hover:text-white">
+                Upgrade workspace
+              </button>
+            </div>
+          </aside>
+
+          <section className="flex-1 overflow-y-auto px-14 py-10">
+            <h1 className="mb-7 text-3xl font-bold">Boards</h1>
+
+            <div className="mb-10">
+              <div className="mb-4 flex items-center justify-between">
+                <h2 className="text-xl font-bold">Suggested templates</h2>
+                <select className="h-10 rounded-md border border-[#3F4654] bg-[#22272B] px-3 text-base outline-none">
+                  <option>Education</option>
+                </select>
+              </div>
+
+              <div className="grid max-w-[920px] grid-cols-4 gap-4">
+                {educationTemplates.map((template, index) => (
+                  <button
+                    key={template}
+                    type="button"
+                    className="h-28 overflow-hidden rounded-lg bg-[#2A2C31] text-left shadow-lg hover:brightness-110"
+                  >
+                    <div
+                      className={`h-12 ${
+                        [
+                          "bg-[linear-gradient(135deg,#4c1d95,#ec4899)]",
+                          "bg-[linear-gradient(135deg,#0f766e,#67e8f9)]",
+                          "bg-[linear-gradient(135deg,#1d4ed8,#38bdf8)]",
+                          "bg-[linear-gradient(135deg,#854d0e,#fbbf24)]",
+                        ][index]
+                      }`}
+                    />
+                    <div className="px-3 py-2 text-base font-bold">
+                      {template}
+                    </div>
+                  </button>
+                ))}
+              </div>
+
+              <button className="mt-4 text-lg font-semibold text-[#85B8FF] hover:underline">
+                Browse full template gallery
+              </button>
+            </div>
+
+            <div className="mb-8 flex items-end justify-between gap-6">
+              <div className="flex gap-2">
+                <label>
+                  <span className="mb-1 block text-base font-bold">Sort by</span>
+                  <select
+                    value={workspaceSort}
+                    onChange={(event) => setWorkspaceSort(event.target.value)}
+                    className="h-10 w-[260px] rounded-md border border-[#6D7179] bg-transparent px-3 text-lg outline-none"
+                  >
+                    <option>Most recently active</option>
+                    <option>Alphabetically</option>
+                  </select>
+                </label>
+
+                <label>
+                  <span className="mb-1 block text-base font-bold">Filter by</span>
+                  <select className="h-10 w-[260px] rounded-md border border-[#6D7179] bg-transparent px-3 text-lg outline-none">
+                    <option>Choose a collection</option>
+                    <option>Education</option>
+                  </select>
+                </label>
+              </div>
+
+              <label>
+                <span className="mb-1 block text-base font-bold">Search</span>
+                <input
+                  value={workspaceSearch}
+                  onChange={(event) => setWorkspaceSearch(event.target.value)}
+                  placeholder="Search boards"
+                  className="h-10 w-[320px] rounded-md border border-[#6D7179] bg-transparent px-4 text-lg outline-none"
+                />
+              </label>
+            </div>
+
+            <div className="grid max-w-[920px] grid-cols-2 gap-5">
+              <button
+                type="button"
+                onClick={() => setShowWorkspaceBoardModal(true)}
+                className="flex h-32 items-center justify-center rounded-lg bg-[#2A2C31] text-xl text-[#C7C9CE] shadow-lg hover:bg-[#33363C]"
+              >
+                Create new board
+              </button>
+
+              {workspaceBoards
+                .filter((workspaceBoard: WorkspaceBoard) =>
+                  workspaceBoard.title
+                    .toLowerCase()
+                    .includes(workspaceSearch.toLowerCase())
+                )
+                .map((workspaceBoard: WorkspaceBoard) => (
+                  <button
+                    key={workspaceBoard.id}
+                    type="button"
+                    onClick={() => {
+                      setWorkspaceFlowStep(null);
+                      router.push(`/board/${workspaceBoard.id}`);
+                    }}
+                    className="h-32 rounded-lg bg-[linear-gradient(135deg,#4c1d95,#2563eb)] p-5 text-left text-xl font-bold text-white shadow-lg hover:brightness-110"
+                  >
+                    {workspaceBoard.title}
+                  </button>
+                ))}
+            </div>
+          </section>
+
+          {showWorkspaceBoardModal && (
+            <div className="absolute inset-0 z-30 flex items-start justify-center bg-black/40 pt-8">
+              <div className="max-h-[94vh] w-[400px] overflow-y-auto rounded-xl bg-[#282A2E] p-4 text-[#D5D6DA] shadow-2xl">
+                <div className="mb-4 flex items-center justify-between">
+                  <span />
+                  <h2 className="text-xl font-bold">Create board</h2>
+                  <button
+                    type="button"
+                    onClick={() => setShowWorkspaceBoardModal(false)}
+                    className="text-2xl leading-none hover:text-white"
+                  >
+                    x
+                  </button>
+                </div>
+
+                <div className="mx-auto mb-4 h-[145px] w-[250px] rounded-lg bg-[linear-gradient(135deg,#075985,#38bdf8)] p-3">
+                  <div className="grid h-full grid-cols-3 gap-3">
+                    {[0, 1, 2].map((item) => (
+                      <div key={item} className="rounded bg-white/90 p-2">
+                        <div className="mb-2 h-3 w-8 rounded bg-[#D9E1E8]" />
+                        <div className="mb-2 h-8 rounded bg-[#F1F2F4]" />
+                        <div className="h-16 rounded bg-[#F1F2F4]" />
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <p className="mb-2 text-base font-bold">Background</p>
+                <div className="mb-3 grid grid-cols-4 gap-2">
+                  {boardBackgrounds.map((background) => (
+                    <button
+                      key={background}
+                      type="button"
+                      className={`h-11 rounded-md ${background}`}
+                    />
+                  ))}
+                </div>
+                <div className="mb-5 grid grid-cols-6 gap-2">
+                  {boardColors.map((color) => (
+                    <button
+                      key={color}
+                      type="button"
+                      className="h-10 rounded-md"
+                      style={{ backgroundColor: color }}
+                    />
+                  ))}
+                  <button
+                    type="button"
+                    className="h-10 rounded-md border border-[#45484F] text-xl"
+                  >
+                    ...
+                  </button>
+                </div>
+
+                <label className="block">
+                  <span className="mb-2 block text-base font-bold">
+                    Board title <span className="text-[#F87168]">*</span>
+                  </span>
+                  <input
+                    value={workspaceBoardTitle}
+                    onChange={(event) =>
+                      setWorkspaceBoardTitle(event.target.value)
+                    }
+                    className={`h-11 w-full rounded-lg border bg-transparent px-3 text-lg outline-none ${
+                      workspaceBoardTitle.trim()
+                        ? "border-[#6D7179]"
+                        : "border-[#F87168]"
+                    }`}
+                  />
+                  {!workspaceBoardTitle.trim() && (
+                    <p className="mt-2 text-lg">Board title is required</p>
+                  )}
+                </label>
+
+                <label className="mt-5 block">
+                  <span className="mb-2 block text-base font-bold">Workspace</span>
+                  <select className="h-11 w-full rounded-lg border border-[#6D7179] bg-[#282A2E] px-3 text-lg outline-none">
+                    <option>{selectedWorkspace.name}</option>
+                  </select>
+                </label>
+
+                <label className="mt-5 block">
+                  <span className="mb-2 block text-base font-bold">Visibility</span>
+                  <select className="h-11 w-full rounded-lg border border-[#6D7179] bg-[#282A2E] px-3 text-lg outline-none">
+                    <option>Workspace</option>
+                    <option>Private</option>
+                  </select>
+                </label>
+
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await createBoard({
+                      title: workspaceBoardTitle,
+                      workspaceId: selectedWorkspace.id,
+                    });
+                  }}
+                  disabled={!workspaceBoardTitle.trim() || isCreatingBoard}
+                  className="mt-5 h-10 w-full rounded-lg bg-[#579DFF] text-lg font-bold text-black hover:bg-[#85B8FF] disabled:cursor-not-allowed disabled:bg-[#3A3D44] disabled:text-[#7A7D84]"
+                >
+                  Create
+                </button>
+                <button
+                  type="button"
+                  className="mt-3 h-10 w-full rounded-lg border border-[#45484F] text-lg font-bold text-[#C7C9CE] hover:bg-[#33363C]"
+                >
+                  Start with a template
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {showKeyboardShortcuts && (
+        <KeyboardShortcutsModal
+          shortcutsEnabled={keyboardShortcutsEnabled}
+          onClose={() => setShowKeyboardShortcuts(false)}
+          onToggleShortcuts={() =>
+            setKeyboardShortcutsEnabled((enabled) => !enabled)
+          }
+        />
+      )}
+
       {/* Main Layout */}
-      <div className="flex gap-3 p-2 h-[calc(100vh-56px)] overflow-hidden">
+      <div className="flex gap-3 p-2 h-[calc(100vh-64px)] overflow-hidden">
         <DragDropContext onDragEnd={handleDragEnd}>
         {/* Sidebar */}
         <div
@@ -2702,6 +5357,7 @@ export default function HomePage({
           } ${
             activeView === "inbox" ? "min-w-0 flex-1" : "min-w-[390px] w-[390px]"
           }`}
+          style={{ backgroundColor: inboxBackgroundColor }}
         >
 
           <div>
@@ -2714,9 +5370,185 @@ export default function HomePage({
                   Inbox
                 </h1>
 
-                <div className="flex gap-4 text-xl text-gray-200">
+                <div className="flex items-center gap-4 text-xl text-gray-200">
                   <span>☰</span>
-                  <span>⋯</span>
+                  <div className="relative">
+                    <button
+                      ref={inboxMenuButtonRef}
+                      type="button"
+                      onClick={() => {
+                        setShowInboxMenu((isOpen) => !isOpen);
+                        setActiveInboxSubmenu(null);
+                      }}
+                      className="flex h-8 w-8 items-center justify-center rounded-md text-lg transition-colors duration-150 hover:bg-white/10"
+                      aria-label="Open Inbox menu"
+                      aria-expanded={showInboxMenu}
+                    >
+                      <span>⋯</span>
+                    </button>
+
+                    {showInboxMenu && (
+                      <div
+                        ref={inboxMenuRef}
+                        className="absolute right-0 top-10 z-[850] w-[300px] overflow-hidden rounded-xl bg-[#2B2D31] py-2 text-[#D5D6DA] opacity-100 shadow-2xl ring-1 ring-black/30 transition-all duration-150"
+                      >
+                        <div className="relative flex h-8 items-center justify-center px-4">
+                          <h2 className="text-[16px] font-bold text-[#BFC3C9]">
+                            {activeInboxSubmenu === "sort"
+                              ? "Sort"
+                              : activeInboxSubmenu === "addFrom"
+                                ? "Add from"
+                                : "Menu"}
+                          </h2>
+                          {activeInboxSubmenu && (
+                            <button
+                              type="button"
+                              onClick={() => setActiveInboxSubmenu(null)}
+                              className="absolute left-3 flex h-7 w-7 items-center justify-center rounded text-lg transition-colors duration-150 hover:bg-[#3B3D42]"
+                              aria-label="Back to Inbox menu"
+                            >
+                              {"<"}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={closeInboxMenu}
+                            className="absolute right-3 flex h-7 w-7 items-center justify-center rounded text-xl leading-none transition-colors duration-150 hover:bg-[#3B3D42]"
+                            aria-label="Close Inbox menu"
+                          >
+                            ×
+                          </button>
+                        </div>
+
+                        {activeInboxSubmenu === "sort" ? (
+                          <div className="mt-2 px-2 pb-1">
+                            {[
+                              { label: "Newest first", key: "newest" },
+                              { label: "Oldest first", key: "oldest" },
+                              { label: "Alphabetically", key: "alphabetical" },
+                            ].map((item) => (
+                              <button
+                                key={item.key}
+                                type="button"
+                                onClick={() =>
+                                  sortInboxCards(
+                                    item.key as
+                                      | "newest"
+                                      | "oldest"
+                                      | "alphabetical"
+                                  )
+                                }
+                                className="flex w-full items-center rounded-md px-3 py-2 text-left text-[15px] font-semibold transition-colors duration-150 hover:bg-[#3B3D42]"
+                              >
+                                {item.label}
+                              </button>
+                            ))}
+                          </div>
+                        ) : activeInboxSubmenu === "addFrom" ? (
+                          <div className="mt-2 px-2 pb-1">
+                            {[
+                              { label: "Add from email", key: "email", icon: "✉" },
+                              { label: "Add from webpages", key: "chrome", icon: "◉" },
+                              { label: "Add from Slack", key: "slack", icon: "✣" },
+                              { label: "Add from Microsoft Teams", key: "teams", icon: "▣" },
+                            ].map((item) => (
+                              <button
+                                key={item.key}
+                                type="button"
+                                onClick={() =>
+                                  openInboxAddFrom(
+                                    item.key as
+                                      | "slack"
+                                      | "chrome"
+                                      | "email"
+                                      | "teams"
+                                  )
+                                }
+                                className="flex w-full items-center gap-3 rounded-md px-3 py-2 text-left text-[15px] font-semibold transition-colors duration-150 hover:bg-[#3B3D42]"
+                              >
+                                <span className="w-5 text-center text-[19px] text-[#D5D6DA]">
+                                  {item.icon}
+                                </span>
+                                <span>{item.label}</span>
+                                <span className="ml-auto text-base font-normal text-[#AEB0B6]">{">"}</span>
+                              </button>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="mt-2">
+                            <div className="px-2">
+                              <button
+                                type="button"
+                                onClick={() => setActiveInboxSubmenu("sort")}
+                                className="flex w-full items-center gap-3 rounded-md px-3 py-2 text-left text-[15px] font-semibold transition-colors duration-150 hover:bg-[#3B3D42]"
+                              >
+                                <span className="w-5 text-center text-[19px] text-[#D5D6DA]">☷</span>
+                                <span>Sort</span>
+                                <span className="ml-auto text-base font-normal text-[#AEB0B6]">{">"}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  closeInboxMenu();
+                                  setShowArchivedInbox(true);
+                                }}
+                                className="flex w-full items-center gap-3 rounded-md px-3 py-2 text-left text-[15px] font-semibold transition-colors duration-150 hover:bg-[#3B3D42]"
+                              >
+                                <span className="w-5 text-center text-[19px] text-[#D5D6DA]">▤</span>
+                                <span>View archived cards</span>
+                              </button>
+                            </div>
+
+                            <div className="my-2 h-px bg-[#45484F]" />
+
+                            <div className="px-2">
+                              <button
+                                type="button"
+                                onClick={() => setActiveInboxSubmenu("addFrom")}
+                                className="flex w-full items-center gap-3 rounded-md px-3 py-2 text-left text-[15px] font-semibold transition-colors duration-150 hover:bg-[#3B3D42]"
+                              >
+                                <span className="w-5 text-center text-[19px] text-[#D5D6DA]">+</span>
+                                <span>Add from</span>
+                                <span className="ml-auto text-base font-normal text-[#AEB0B6]">{">"}</span>
+                              </button>
+                            </div>
+
+                            <div className="my-2 h-px bg-[#45484F]" />
+
+                            <div className="px-2">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  closeInboxMenu();
+                                  setShowInboxBackgroundPicker(true);
+                                }}
+                                className="flex w-full items-center gap-3 rounded-md px-3 py-2 text-left text-[15px] font-semibold transition-colors duration-150 hover:bg-[#3B3D42]"
+                              >
+                                <span
+                                  className="h-5 w-5 rounded"
+                                  style={{ backgroundColor: inboxBackgroundColor }}
+                                />
+                                <span>Change background</span>
+                                <span className="ml-auto text-base font-normal text-[#AEB0B6]">{">"}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  closeInboxMenu();
+                                  setShowInboxSettings(true);
+                                }}
+                                className="flex w-full items-center gap-3 rounded-md px-3 py-2 text-left text-[15px] font-semibold transition-colors duration-150 hover:bg-[#3B3D42]"
+                              >
+                                <span className="w-5 text-center text-[19px] text-[#D5D6DA]">⚙</span>
+                                <span>Settings</span>
+                                <span className="ml-auto text-base font-normal text-[#AEB0B6]">{">"}</span>
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 </div>
 
               </div>
@@ -2850,7 +5682,7 @@ export default function HomePage({
                       <div
                         className="w-full h-14"
                         style={{
-                          background: card.coverColor,
+                          backgroundColor: card.coverColor,
                         }}
                       />
                     )}
@@ -2863,7 +5695,7 @@ export default function HomePage({
                         <div
                           className="w-2 h-10 rounded-full mb-3"
                           style={{
-                            background: card.label,
+                            backgroundColor: card.label,
                           }}
                         />
                       )}
@@ -2951,11 +5783,11 @@ export default function HomePage({
                             <button
                               key={item}
                               onPointerDown={(e) => e.stopPropagation()}
-                              onClick={() => {
+                              onClick={async () => {
 
                                 if (item === "Open card") {
 
-                                  void openCardModal(card, "Inbox");
+                                  await openCardModal(card, "Inbox");
                                   setActiveMenu(null);
 
                                 }
@@ -2980,7 +5812,7 @@ export default function HomePage({
                                   setMemberSearch("");
                                   setSelectedCardIndex(index);
                                   setSelectedColumnIndex(-1);
-                                  void fetchBoardMembers(boardId);
+                                  await fetchBoardMembers(boardId);
                                   setShowMembers(true);
                                   setActiveMenu(null);
 
@@ -2999,14 +5831,14 @@ export default function HomePage({
 
                                   if (!inboxCards[index]) return;
 
-                                  void copyCard(inboxCards[index], "inbox", -1);
+                                  await copyCard(inboxCards[index], "inbox", -1);
                                   setActiveMenu(null);
 
                                 }
 
                                 else if (item === "Copy link") {
 
-                                  void copyCardLink(card.id);
+                                  await copyCardLink(card.id);
 
                                   alert("Card link copied!");
 
@@ -3016,7 +5848,7 @@ export default function HomePage({
 
                                 else if (item === "Archive") {
 
-                                  void archiveCard(card.id, "inbox", -1, index);
+                                  await archiveCard(card.id, "inbox", -1, index);
 
                                   setActiveMenu(null);
 
@@ -3065,17 +5897,17 @@ export default function HomePage({
               <button
                 type="button"
                 onClick={() => setShowConsolidatePanel(true)}
-                className="absolute bottom-5 left-8 right-8 bg-[#1F2A44] rounded-full px-4 py-3 flex items-center justify-between text-left hover:bg-[#263653]"
+                className="absolute bottom-5 left-8 right-8 flex items-center justify-between rounded-full bg-[#1F2A44] px-4 py-3 text-left hover:bg-[#263653]"
               >
 
                 <div className="flex gap-2">
-                  <div className="w-6 h-6 bg-yellow-400 rounded-full"></div>
-                  <div className="w-6 h-6 bg-pink-400 rounded-full"></div>
-                  <div className="w-6 h-6 bg-green-400 rounded-full"></div>
+                  <div className="h-6 w-6 rounded-full bg-[#579DFF]"></div>
+                  <div className="h-6 w-6 rounded-full bg-[#F7C600]"></div>
+                  <div className="h-6 w-6 rounded-full bg-[#00C781]"></div>
                 </div>
 
-                <p className="text-[16px] text-gray-300">
-                  Consolidate your todos
+                <p className="text-[16px] font-semibold text-gray-300">
+                  Consolidate your to-dos
                 </p>
 
                 <span className="text-gray-300">
@@ -3087,7 +5919,7 @@ export default function HomePage({
           </div>
 
           {showConsolidatePanel && (
-            <div className="absolute inset-x-0 bottom-0 top-16 z-[250] rounded-t-[28px] border border-[#2F4256] bg-gradient-to-b from-[#1F342F] to-[#1B2535] px-8 py-6 shadow-2xl">
+            <div className="absolute inset-x-0 bottom-0 z-[250] h-[720px] max-h-[calc(100%-16px)] rounded-[24px] border border-[#2F4256] bg-[linear-gradient(180deg,#1B332E_0%,#20242B_30%,#192638_100%)] px-8 py-6 shadow-2xl">
               <div className="flex justify-end">
                 <button
                   type="button"
@@ -3100,27 +5932,82 @@ export default function HomePage({
               </div>
 
               <div className="mt-16 flex flex-col items-center">
-                <h2 className="text-2xl font-bold text-gray-200">
+                <h2 className="text-[25px] font-bold text-gray-200">
                   Consolidate your to-dos
                 </h2>
 
-                <div className="relative mt-10 h-[270px] w-[280px]">
-                  {integrations.map((integration) => {
-                    const display = integrationDisplay[integration.provider];
+                <div className="relative mt-9 h-[270px] w-[280px]">
+                  <button
+                    type="button"
+                    onClick={() => handleConsolidateProviderClick("gmail")}
+                    className="absolute left-6 top-0 flex h-24 w-24 items-center justify-center rounded-full border border-[#579DFF] bg-[#172236] text-[#579DFF] transition hover:scale-105"
+                    aria-label="Open Gmail"
+                    title="Gmail"
+                  >
+                    <svg viewBox="0 0 48 48" className="h-12 w-12" aria-hidden="true">
+                      <path d="M9 14h30v22H9z" fill="none" stroke="currentColor" strokeWidth="4" strokeLinejoin="round" />
+                      <path d="m10 15 14 12 14-12" fill="none" stroke="currentColor" strokeWidth="4" strokeLinecap="round" strokeLinejoin="round" />
+                    </svg>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleConsolidateProviderClick("google")}
+                    className="absolute right-2 top-8 flex h-24 w-24 items-center justify-center rounded-full border border-[#B08B00] bg-[#172236] transition hover:scale-105"
+                    aria-label="Chrome integration"
+                    title="Chrome"
+                  >
+                    <span className="relative flex h-12 w-12 items-center justify-center rounded-full bg-[conic-gradient(#4285F4_0deg_90deg,#34A853_90deg_180deg,#FBBC05_180deg_270deg,#EA4335_270deg_360deg)]">
+                      <span className="h-6 w-6 rounded-full border-4 border-white bg-[#4285F4]" />
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleConsolidateProviderClick("slack")}
+                    className="absolute left-0 top-36 flex h-20 w-20 items-center justify-center rounded-full border border-[#00C781] bg-[#172236] transition hover:scale-105"
+                    aria-label="Slack integration"
+                    title="Slack"
+                  >
+                    <span className="grid grid-cols-2 gap-1">
+                      <span className="h-3 w-3 rounded bg-[#36C5F0]" />
+                      <span className="h-3 w-3 rounded bg-[#2EB67D]" />
+                      <span className="h-3 w-3 rounded bg-[#ECB22E]" />
+                      <span className="h-3 w-3 rounded bg-[#E01E5A]" />
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleConsolidateProviderClick("microsoft")}
+                    className="absolute bottom-4 right-8 flex h-20 w-20 items-center justify-center rounded-full border border-[#C97CFF] bg-[#172236] text-3xl font-bold text-[#C97CFF] transition hover:scale-105"
+                    aria-label="Open Microsoft Teams"
+                    title="Microsoft Teams"
+                  >
+                    T
+                  </button>
+
+                  <div className="absolute left-[96px] top-[104px] flex h-20 w-20 items-center justify-center rounded-full border border-[#F7C600] bg-[#172236] text-[#F7C600]">
+                    <svg viewBox="0 0 48 48" className="h-11 w-11" aria-hidden="true">
+                      <rect x="14" y="7" width="20" height="34" rx="3" fill="none" stroke="currentColor" strokeWidth="4" />
+                      <path d="M21 35h6" stroke="currentColor" strokeWidth="3" strokeLinecap="round" />
+                    </svg>
+                  </div>
+                  {[...integrations, null].map((integration) => {
+                    const provider = integration?.provider ?? "mobile";
+                    const display = integrationDisplay[provider];
 
                     return (
                       <button
-                        key={integration.provider}
+                        key={provider}
                         type="button"
-                        onClick={() =>
-                          void toggleIntegrationConnection(integration)
-                        }
+                        onClick={() => setActiveTodoProvider(provider)}
                         disabled={
                           connectIntegrationMutation.isPending ||
                           disconnectIntegrationMutation.isPending
                         }
-                        className={`absolute flex items-center justify-center rounded-full border bg-[#172236] font-bold transition hover:scale-105 disabled:cursor-not-allowed ${display.className} ${display.border} ${display.text} ${
-                          integration.isConnected
+                        className={`hidden absolute items-center justify-center rounded-full border bg-[#172236] font-bold transition hover:scale-105 disabled:cursor-not-allowed ${display.className} ${display.border} ${display.text} ${
+                          integration?.isConnected
                             ? "ring-2 ring-[#9BD54A]"
                             : ""
                         }`}
@@ -3128,7 +6015,7 @@ export default function HomePage({
                         title={display.label}
                       >
                         <span>{display.shortLabel}</span>
-                        {integration.isConnected && (
+                        {integration?.isConnected && (
                           <span className="absolute -bottom-2 rounded-full bg-[#9BD54A] px-2 py-0.5 text-xs font-bold text-[#1D2125]">
                             Connected
                           </span>
@@ -3151,7 +6038,7 @@ export default function HomePage({
                     </span>
                   </div>
 
-                  <span className="absolute right-8 top-[-4px] rounded-md bg-[#24262B] px-5 py-2 text-sm font-bold text-[#85B8FF] shadow-lg">
+                  <span className="hidden absolute right-8 top-[-4px] rounded-md bg-[#24262B] px-5 py-2 text-sm font-bold text-[#85B8FF] shadow-lg">
                     NEW
                   </span>
 
@@ -3165,8 +6052,26 @@ export default function HomePage({
                 </div>
               </div>
 
-              <div className="absolute bottom-10 left-0 right-0 flex items-center justify-center gap-4 text-lg font-semibold text-gray-400">
-                <span className="text-3xl">▣</span>
+              <div className="absolute bottom-9 left-0 right-0 flex items-center justify-center gap-4 text-lg font-semibold text-gray-400">
+                <svg viewBox="0 0 24 24" className="h-7 w-7" aria-hidden="true">
+                  <rect
+                    x="5"
+                    y="10"
+                    width="14"
+                    height="10"
+                    rx="2"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                  />
+                  <path
+                    d="M8 10V7a4 4 0 0 1 8 0v3"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeLinecap="round"
+                    strokeWidth="2"
+                  />
+                </svg>
                 <span>Inbox is only visible to you</span>
               </div>
             </div>
@@ -3181,14 +6086,14 @@ export default function HomePage({
                 relative
                 transition-all
                 duration-300
-                bg-[linear-gradient(135deg,#4c1d95_0%,#7c3aed_50%,#2563eb_100%)]
                 ${activeView === "inbox" ? "hidden" : ""}
 
               `}
+              style={boardBackgroundStyle}
             >
 
               {/* Board Header */}
-              <div className="h-16 bg-[#69428A] flex items-center justify-between px-8">
+              <div className="relative z-[700] h-16 bg-black/20 flex items-center justify-between px-8 backdrop-blur-[1px]">
 
                 <div className="flex items-center gap-4 [&>span.text-xl]:hidden">
 
@@ -3205,8 +6110,19 @@ export default function HomePage({
                       ⋮
                     </button>
 
-                    {showBoardActions && (
-                      <div className="absolute left-0 top-12 z-[650] w-[220px] rounded-xl bg-[#2C2F36] p-2 text-base text-gray-200 shadow-2xl">
+                    {showBoardActions && !showBoardBackgroundDrawer && (
+                      <div className="absolute left-0 top-12 z-[900] w-[240px] rounded-xl bg-[#2C2F36] p-2 text-sm text-gray-200 shadow-2xl">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowBoardBackgroundDrawer(true);
+                            setShowBoardActions(false);
+                          }}
+                          className="w-full rounded-lg px-3 py-2.5 text-left hover:bg-[#3B444D]"
+                        >
+                          Change Background
+                        </button>
+                        <div className="my-2 h-px bg-[#45484F]" />
                         <button
                           type="button"
                           onClick={() => {
@@ -3214,15 +6130,17 @@ export default function HomePage({
                             setShowRenameBoard(true);
                             setShowBoardActions(false);
                           }}
-                          className="w-full rounded-lg px-4 py-3 text-left hover:bg-[#3B444D]"
+                          className="w-full rounded-lg px-3 py-2.5 text-left hover:bg-[#3B444D]"
                         >
                           Rename board
                         </button>
                         <button
                           type="button"
-                          onClick={() => void deleteBoard()}
+                          onClick={async () => {
+                            await deleteBoard();
+                          }}
                           disabled={isDeletingBoard}
-                          className="w-full rounded-lg px-4 py-3 text-left text-red-300 hover:bg-red-950/40 disabled:cursor-not-allowed disabled:text-gray-500"
+                          className="w-full rounded-lg px-3 py-2.5 text-left text-red-300 hover:bg-red-950/40 disabled:cursor-not-allowed disabled:text-gray-500"
                         >
                           {isDeletingBoard ? "Deleting..." : "Delete board"}
                         </button>
@@ -3241,11 +6159,17 @@ export default function HomePage({
                       className="block rounded-full focus:outline-none focus:ring-2 focus:ring-[#85B8FF]"
                       aria-label="Open profile menu"
                     >
-                      <img
-                        src="https://i.pravatar.cc/150?img=32"
-                        alt="Manya Kothari profile"
-                        className="w-10 h-10 rounded-full"
-                      />
+                      {user?.imageUrl ? (
+                        <img
+                          src={user.imageUrl}
+                          alt={`${currentUserName} profile`}
+                          className="w-10 h-10 rounded-full"
+                        />
+                      ) : (
+                        <span className="flex h-10 w-10 items-center justify-center rounded-full bg-[#D8B5EE] text-sm font-bold text-[#092957]">
+                          {currentUserInitials}
+                        </span>
+                      )}
                     </button>
 
                     {showProfileMenu && (
@@ -3261,31 +6185,45 @@ export default function HomePage({
                           </button>
 
                           <div className="flex items-center gap-5">
-                            <img
-                              src="https://i.pravatar.cc/180?img=32"
-                              alt="Manya Kothari"
-                              className="h-32 w-32 rounded-full border border-black/20"
-                            />
+                            {user?.imageUrl ? (
+                              <img
+                                src={user.imageUrl}
+                                alt={currentUserName}
+                                className="h-32 w-32 rounded-full border border-black/20"
+                              />
+                            ) : (
+                              <span className="flex h-32 w-32 items-center justify-center rounded-full border border-black/20 bg-[#D8B5EE] text-4xl font-bold text-[#092957]">
+                                {currentUserInitials}
+                              </span>
+                            )}
 
                             <div>
                               <h2 className="text-3xl font-semibold text-[#071C34]">
-                                Manya Kothari
+                                {currentUserName}
                               </h2>
                               <p className="text-xl text-[#071C34]">
-                                @manyakothari
+                                {currentUserHandle}
                               </p>
                             </div>
                           </div>
                         </div>
 
                         <div className="px-5 py-6">
-                          <button className="w-full text-left text-2xl text-[#D5D6DA] hover:text-white">
+                          <button
+                            type="button"
+                            onClick={openProfileEditModal}
+                            className="w-full text-left text-2xl text-[#D5D6DA] hover:text-white"
+                          >
                             Edit profile info
                           </button>
 
                           <div className="my-8 h-px bg-[#45484F]" />
 
-                          <button className="w-full text-left text-2xl text-[#D5D6DA] hover:text-white">
+                          <button
+                            type="button"
+                            onClick={openMemberActivityModal}
+                            className="w-full text-left text-2xl text-[#D5D6DA] hover:text-white"
+                          >
                             View member&apos;s board activity
                           </button>
                         </div>
@@ -3304,7 +6242,9 @@ export default function HomePage({
                   <div className="group relative">
                     <button
                       type="button"
-                      onClick={() => void toggleBoardStar()}
+                      onClick={async () => {
+                        await toggleBoardStar();
+                      }}
                       className={`flex h-12 w-12 items-center justify-center rounded-lg text-3xl transition ${
                         isBoardStarred
                           ? "bg-[#F5CD47] text-[#172B4D]"
@@ -3324,8 +6264,8 @@ export default function HomePage({
                   </div>
                   <button
                     type="button"
-                    onClick={() => {
-                      void fetchBoardMembers(boardId);
+                    onClick={async () => {
+                      await fetchBoardMembers(boardId);
                       setShowBoardMembers(true);
                     }}
                     className="rounded-xl bg-white/10 px-3 py-2 text-xl hover:bg-white/20"
@@ -3336,8 +6276,8 @@ export default function HomePage({
 
                   <button
                     type="button"
-                    onClick={() => {
-                      void fetchBoardMembers(boardId);
+                    onClick={async () => {
+                      await fetchBoardMembers(boardId);
                       setShowShareModal(true);
                       setShareError("");
                     }}
@@ -3356,7 +6296,7 @@ export default function HomePage({
                 <div className="absolute right-0 top-16 z-[200] h-[calc(100%-64px)] w-[420px] max-w-[calc(100vw-24px)] rounded-l-xl border border-[#3A3D44] bg-[#282A2E] text-[#B8BAC0] shadow-2xl">
                   <div className="sticky top-0 z-10 flex items-center justify-center border-b border-[#34373D] bg-[#282A2E] px-5 py-3">
                     <h2 className="text-lg font-bold text-[#C7C9CE]">
-                      Filter
+                      Filter{activeFilterCount > 0 ? `s (${activeFilterCount})` : ""}
                     </h2>
                     <button
                       type="button"
@@ -3369,13 +6309,23 @@ export default function HomePage({
                   </div>
 
                   <div className="h-[calc(100%-53px)] overflow-y-auto px-5 py-4">
+                    {activeFilterCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setFilters(initialFilters)}
+                        className="mb-4 rounded-md bg-[#3B3D42] px-3 py-2 text-sm font-semibold text-[#D5D6DA] transition-colors duration-150 hover:bg-[#4A4D55]"
+                      >
+                        Clear all filters
+                      </button>
+                    )}
+
                     <section className="mb-5">
                       <h3 className="mb-2 text-base font-bold text-[#B8BAC0]">
                         Keyword
                       </h3>
                       <input
-                        value={filterKeyword}
-                        onChange={(e) => setFilterKeyword(e.target.value)}
+                        value={filters.keyword}
+                        onChange={(e) => updateFilterKeyword(e.target.value)}
                         placeholder="Enter a keyword..."
                         className="h-11 w-full rounded-lg border-2 border-[#7DB4FF] bg-[#222428] px-3 text-lg text-white outline-none placeholder:text-[#AEB0B6]"
                       />
@@ -3389,19 +6339,27 @@ export default function HomePage({
                         Members
                       </h3>
                       <label className="mb-4 flex items-center gap-4 text-base font-semibold">
-                        <input type="checkbox" className="h-5 w-5 accent-[#579DFF]" />
+                        <input
+                          type="checkbox"
+                          checked={filters.members.includes("none")}
+                          onChange={() => toggleFilter("members", "none")}
+                          className="h-5 w-5 accent-[#579DFF]"
+                        />
                         <span className="flex h-8 w-8 items-center justify-center rounded-full bg-[#3A3D44] text-lg">
                           ♙
                         </span>
                         <span>No members</span>
                       </label>
                       <label className="flex items-center gap-4 text-base font-semibold">
-                        <input type="checkbox" className="h-5 w-5 accent-[#579DFF]" />
-                        <img
-                          src="https://i.pravatar.cc/80?img=32"
-                          alt="member"
-                          className="h-8 w-8 rounded-full"
+                        <input
+                          type="checkbox"
+                          checked={filters.members.includes("me")}
+                          onChange={() => toggleFilter("members", "me")}
+                          className="h-5 w-5 accent-[#579DFF]"
                         />
+                        <span className="flex h-8 w-8 items-center justify-center rounded-full bg-[#D8B5EE] text-xs font-bold text-[#092957]">
+                          {currentUserInitials}
+                        </span>
                         <span>Cards assigned to me</span>
                       </label>
                     </section>
@@ -3410,14 +6368,22 @@ export default function HomePage({
                       <h3 className="mb-3 text-base font-bold text-[#B8BAC0]">
                         Card status
                       </h3>
-                      {["Marked as complete", "Not marked as complete"].map(
+                      {[
+                        { label: "Marked as complete", value: "complete" },
+                        { label: "Not marked as complete", value: "incomplete" },
+                      ].map(
                         (item) => (
                           <label
-                            key={item}
+                            key={item.value}
                             className="mb-4 flex items-center gap-6 text-lg text-[#D0D1D5]"
                           >
-                            <input type="checkbox" className="h-5 w-5 accent-[#579DFF]" />
-                            <span>{item}</span>
+                            <input
+                              type="checkbox"
+                              checked={filters.status.includes(item.value)}
+                              onChange={() => toggleFilter("status", item.value)}
+                              className="h-5 w-5 accent-[#579DFF]"
+                            />
+                            <span>{item.label}</span>
                           </label>
                         )
                       )}
@@ -3428,17 +6394,22 @@ export default function HomePage({
                         Due date
                       </h3>
                       {[
-                        { label: "No dates", color: "bg-[#3A3D44]", icon: "□" },
-                        { label: "Overdue", color: "bg-[#FF6B66]", icon: "!" },
-                        { label: "Due in the next day", color: "bg-[#F7C600]", icon: "!" },
-                        { label: "Due in the next week", color: "bg-[#3A3D44]", icon: "◷" },
-                        { label: "Due in the next month", color: "bg-[#3A3D44]", icon: "◷" },
+                        { label: "No dates", value: "none", color: "bg-[#3A3D44]", icon: "□" },
+                        { label: "Overdue", value: "overdue", color: "bg-[#FF6B66]", icon: "!" },
+                        { label: "Due in the next day", value: "day", color: "bg-[#F7C600]", icon: "!" },
+                        { label: "Due in the next week", value: "week", color: "bg-[#3A3D44]", icon: "◷" },
+                        { label: "Due in the next month", value: "month", color: "bg-[#3A3D44]", icon: "◷" },
                       ].map((item) => (
                         <label
                           key={item.label}
                           className="mb-4 flex items-center gap-4 text-lg text-[#D0D1D5]"
                         >
-                          <input type="checkbox" className="h-5 w-5 accent-[#579DFF]" />
+                          <input
+                            type="checkbox"
+                            checked={filters.dueDate.includes(item.value)}
+                            onChange={() => toggleFilter("dueDate", item.value)}
+                            className="h-5 w-5 accent-[#579DFF]"
+                          />
                           <span
                             className={`${item.color} flex h-8 w-8 items-center justify-center rounded-full text-sm text-black`}
                           >
@@ -3454,25 +6425,47 @@ export default function HomePage({
                         Labels
                       </h3>
                       <label className="mb-3 flex items-center gap-4 text-base font-semibold">
-                        <input type="checkbox" className="h-5 w-5 accent-[#579DFF]" />
+                        <input
+                          type="checkbox"
+                          checked={filters.labels.includes("none")}
+                          onChange={() => toggleFilter("labels", "none")}
+                          className="h-5 w-5 accent-[#579DFF]"
+                        />
                         <span className="flex h-8 w-8 items-center justify-center rounded-full bg-[#3A3D44] text-lg">
                           ◇
                         </span>
                         <span>No labels</span>
                       </label>
-                      {["#287C52", "#8A6900", "#B65300"].map((color) => (
-                        <label key={color} className="mb-2 flex items-center gap-5">
-                          <input type="checkbox" className="h-5 w-5 accent-[#579DFF]" />
+                      {labelFilterOptions.map((labelOption) => (
+                        <label key={labelOption.value} className="mb-2 flex items-center gap-5">
+                          <input
+                            type="checkbox"
+                            checked={filters.labels.includes(labelOption.value)}
+                            onChange={() => toggleFilter("labels", labelOption.value)}
+                            className="h-5 w-5 accent-[#579DFF]"
+                          />
                           <span
                             className="h-9 flex-1 rounded-md"
-                            style={{ backgroundColor: color }}
+                            style={{ backgroundColor: labelOption.color }}
+                            title={labelOption.label}
                           />
                         </label>
                       ))}
-                      <label className="mb-5 flex items-center gap-5 text-lg text-[#AEB0B6]">
-                        <input type="checkbox" className="h-5 w-5 accent-[#579DFF]" />
-                        <span className="flex-1">Select labels</span>
-                        <span>⌄</span>
+                      <label className="mb-5 block text-sm font-semibold text-[#AEB0B6]">
+                        <span className="mb-2 block">Label match mode</span>
+                        <select
+                          value={filters.matchMode}
+                          onChange={(event) =>
+                            setFilters((currentFilters) => ({
+                              ...currentFilters,
+                              matchMode: event.target.value as "any" | "exact",
+                            }))
+                          }
+                          className="h-11 w-full rounded-lg border border-[#59616E] bg-[#222428] px-3 text-base text-[#D5D6DA] outline-none focus:border-[#85B8FF]"
+                        >
+                          <option value="any">Any match</option>
+                          <option value="exact">Exact match</option>
+                        </select>
                       </label>
                     </section>
 
@@ -3481,17 +6474,22 @@ export default function HomePage({
                         Activity
                       </h3>
                       {[
-                        "Active in the last week",
-                        "Active in the last two weeks",
-                        "Active in the last four weeks",
-                        "Without activity in the last four weeks",
+                        { label: "Active in the last week", value: "week" },
+                        { label: "Active in the last two weeks", value: "two-weeks" },
+                        { label: "Active in the last four weeks", value: "four-weeks" },
+                        { label: "Without activity in the last four weeks", value: "without-four-weeks" },
                       ].map((item) => (
                         <label
-                          key={item}
+                          key={item.value}
                           className="mb-4 flex items-center gap-5 text-lg text-[#D0D1D5]"
                         >
-                          <input type="checkbox" className="h-5 w-5 accent-[#579DFF]" />
-                          <span>{item}</span>
+                          <input
+                            type="checkbox"
+                            checked={filters.activity.includes(item.value)}
+                            onChange={() => toggleFilter("activity", item.value)}
+                            className="h-5 w-5 accent-[#579DFF]"
+                          />
+                          <span>{item.label}</span>
                         </label>
                       ))}
                     </section>
@@ -3501,9 +6499,14 @@ export default function HomePage({
 
               {/* Board Area */}
               <div className="h-[calc(100vh-140px)] overflow-x-auto overflow-y-hidden p-3">
+                  {hasActiveFilters && visibleCardCount === 0 && (
+                    <div className="mb-3 w-fit rounded-lg bg-[#1D2125]/90 px-4 py-3 text-sm font-semibold text-[#D5D6DA] shadow">
+                      No cards match the selected filters.
+                    </div>
+                  )}
                   <div className="flex gap-4 items-start min-w-max">
 
-                    {boardData.map((column, index) => {
+                    {visibleBoardData.map((column, index) => {
                       const isCollapsed = collapsedColumns.includes(index);
 
                       return (
@@ -3578,11 +6581,16 @@ export default function HomePage({
 
                                   {/* Cards */}
                                   <div className="space-y-2">
-                                    {column.cards.map((card, cardIndex) => (
+                                    {column.cards.map((card, visibleCardIndex) => {
+                                      const cardIndex = boardData[index]?.cards.findIndex(
+                                        (boardCard) => boardCard.id === card.id
+                                      ) ?? visibleCardIndex;
+
+                                      return (
                                       <Draggable
                                         key={card.id}
                                         draggableId={card.id}
-                                        index={cardIndex}
+                                        index={visibleCardIndex}
                                       >
                                         {(provided) => (
                                           <div
@@ -3604,14 +6612,14 @@ export default function HomePage({
                                                 <div
                                                   className="w-full h-16 rounded-md mb-2"
                                                   style={{
-                                                    background: card.coverColor,
+                                                    backgroundColor: card.coverColor,
                                                   }}
                                                 />
                                               )}
                                               <div
-                                                onDoubleClick={() => {
+                                                onDoubleClick={async () => {
 
-                                                  void openCardModal(card, column.title);
+                                                  await openCardModal(card, column.title);
 
                                                 }}
                                                 className="
@@ -3810,15 +6818,15 @@ export default function HomePage({
                                                       <button
                                                         key={item}
                                                         onPointerDown={(e) => e.stopPropagation()}
-                                                        onClick={(e) => {
+                                                        onClick={async (e) => {
                                                           e.stopPropagation();
                                                           if (item === "Open card") {
-                                                            void openCardModal(card, column.title);
+                                                            await openCardModal(card, column.title);
                                                             setActiveMenu(null);
                                                           } else if (item === "Rename card") {
                                                             openRenameCard(card, index, cardIndex);
                                                           } else if (item === "Archive") {
-                                                            void archiveCard(card.id, "board", index, cardIndex);
+                                                            await archiveCard(card.id, "board", index, cardIndex);
                                                             setActiveMenu(null);
                                                           } else if (item === "Edit labels") {
                                                             setShowLabels(true);
@@ -3827,7 +6835,7 @@ export default function HomePage({
                                                             setActiveMenu(null);
                                                           } else if (item === "Change members") {
                                                             setMemberSearch("");
-                                                            void fetchBoardMembers(boardId);
+                                                            await fetchBoardMembers(boardId);
                                                             setShowMembers(true);
                                                             setActiveMenu(null);
                                                           } else if (item === "Change cover") {
@@ -3836,10 +6844,10 @@ export default function HomePage({
                                                             setShowCover(true);
                                                             setActiveMenu(null);
                                                           } else if (item === "Copy card") {
-                                                            void copyCard(card, "board", index);
+                                                            await copyCard(card, "board", index);
                                                             setActiveMenu(null);
                                                           } else if (item === "Copy link") {
-                                                            void copyCardLink(card.id);
+                                                            await copyCardLink(card.id);
                                                             alert("Card link copied!");
                                                             setActiveMenu(null);
                                                           }
@@ -3856,7 +6864,8 @@ export default function HomePage({
                                           </div>
                                         )}
                                       </Draggable>
-                                    ))}
+                                      );
+                                    })}
                                     {provided.placeholder}
 
                                     {activeColumn === index ? (
@@ -4154,10 +7163,10 @@ export default function HomePage({
                 <input
                   value={renameBoardTitle}
                   onChange={(event) => setRenameBoardTitle(event.target.value)}
-                  onKeyDown={(event) => {
+                  onKeyDown={async (event) => {
                     if (event.key === "Enter") {
                       event.preventDefault();
-                      void renameBoard();
+                      await renameBoard();
                     }
                   }}
                   className="mb-5 h-12 w-full rounded-lg border border-[#85B8FF] bg-[#1D2125] px-4 text-white outline-none"
@@ -4166,7 +7175,9 @@ export default function HomePage({
                 <div className="flex items-center gap-3">
                   <button
                     type="button"
-                    onClick={() => void renameBoard()}
+                    onClick={async () => {
+                      await renameBoard();
+                    }}
                     disabled={!renameBoardTitle.trim() || isRenamingBoard}
                     className="rounded-xl bg-[#579DFF] px-5 py-2 font-medium text-black hover:bg-[#85B8FF] disabled:cursor-not-allowed disabled:opacity-50"
                   >
@@ -4204,10 +7215,10 @@ export default function HomePage({
                 <input
                   value={renameCardTitle}
                   onChange={(event) => setRenameCardTitle(event.target.value)}
-                  onKeyDown={(event) => {
+                  onKeyDown={async (event) => {
                     if (event.key === "Enter") {
                       event.preventDefault();
-                      void renameCard();
+                      await renameCard();
                     }
                   }}
                   className="mb-5 h-12 w-full rounded-lg border border-[#85B8FF] bg-[#1D2125] px-4 text-white outline-none"
@@ -4216,7 +7227,9 @@ export default function HomePage({
                 <div className="flex items-center gap-3">
                   <button
                     type="button"
-                    onClick={() => void renameCard()}
+                    onClick={async () => {
+                      await renameCard();
+                    }}
                     disabled={!renameCardTitle.trim() || isRenamingCard}
                     className="rounded-xl bg-[#579DFF] px-5 py-2 font-medium text-black hover:bg-[#85B8FF] disabled:cursor-not-allowed disabled:opacity-50"
                   >
@@ -4286,7 +7299,9 @@ export default function HomePage({
 
                       <div className="flex gap-4">
                         <button
-                          onPointerUp={() => void saveCardDescription()}
+                          onPointerUp={async () => {
+                            await saveCardDescription();
+                          }}
                           disabled={isSavingDescription}
                           className="
                           bg-[#579DFF]
@@ -4348,10 +7363,10 @@ export default function HomePage({
                       placeholder="Write a comment..."
                       value={commentText}
                       onChange={(event) => setCommentText(event.target.value)}
-                      onKeyDown={(event) => {
+                      onKeyDown={async (event) => {
                         if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
                           event.preventDefault();
-                          void createComment();
+                          await createComment();
                         }
                       }}
                       className="
@@ -4370,7 +7385,9 @@ export default function HomePage({
 
                     <button
                       type="button"
-                      onClick={() => void createComment()}
+                      onClick={async () => {
+                        await createComment();
+                      }}
                       disabled={!commentText.trim() || isPostingComment}
                       className="
                       mt-3
@@ -4426,7 +7443,9 @@ export default function HomePage({
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => void deleteComment(comment.id)}
+                                  onClick={async () => {
+                                    await deleteComment(comment.id);
+                                  }}
                                   className="text-red-300 hover:text-red-200"
                                 >
                                   Delete
@@ -4456,7 +7475,9 @@ export default function HomePage({
                                 <div className="mt-3 flex gap-3">
                                   <button
                                     type="button"
-                                    onClick={() => void updateComment(comment.id)}
+                                    onClick={async () => {
+                                      await updateComment(comment.id);
+                                    }}
                                     disabled={!editingCommentText.trim()}
                                     className="rounded-lg bg-[#579DFF] px-4 py-2 font-medium text-black disabled:cursor-not-allowed disabled:opacity-50"
                                   >
@@ -4582,8 +7603,8 @@ export default function HomePage({
                       </div>
 
                       <div
-                        onClick={() => {
-                          void saveSelectedCardLabel(item.color, item.name);
+                        onClick={async () => {
+                          await saveSelectedCardLabel(item.color, item.name);
                         }}
                         className="
               flex-1
@@ -4881,10 +7902,10 @@ export default function HomePage({
                         setNewBoardMemberName(event.target.value);
                         setBoardMemberError("");
                       }}
-                      onKeyDown={(event) => {
+                      onKeyDown={async (event) => {
                         if (event.key === "Enter") {
                           event.preventDefault();
-                          void addBoardMember();
+                          await addBoardMember();
                         }
                       }}
                       placeholder="Manya Kothari"
@@ -4892,7 +7913,9 @@ export default function HomePage({
                     />
                     <button
                       type="button"
-                      onClick={() => void addBoardMember()}
+                      onClick={async () => {
+                        await addBoardMember();
+                      }}
                       disabled={!newBoardMemberName.trim() || isAddingBoardMember}
                       className="rounded-lg bg-[#579DFF] px-4 py-3 font-medium text-black hover:bg-[#85B8FF] disabled:cursor-not-allowed disabled:opacity-50"
                     >
@@ -4942,7 +7965,9 @@ export default function HomePage({
 
                         <button
                           type="button"
-                          onClick={() => void removeBoardMember(member.userId)}
+                          onClick={async () => {
+                            await removeBoardMember(member.userId);
+                          }}
                           disabled={removingBoardMemberId === member.userId}
                           className="rounded-lg px-3 py-2 text-sm font-semibold text-red-300 hover:bg-red-950/40 disabled:cursor-not-allowed disabled:text-gray-500"
                         >
@@ -4958,134 +7983,266 @@ export default function HomePage({
             </div>
           )}
           {showShareModal && (
-            <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-[999]">
-              <div className="w-[520px] max-h-[90vh] overflow-y-auto bg-[#2B2D33] rounded-2xl p-5">
-                <div className="flex items-center justify-center relative mb-5">
-                  <h2 className="text-2xl font-semibold text-gray-300">
+            <div className="fixed inset-0 z-[1000] flex items-center justify-center bg-black/50 px-4 py-6">
+              <div className="w-full max-w-[860px] max-h-[88vh] overflow-y-auto rounded-xl bg-[#2B2D33] p-6 text-[#D5D6DA] shadow-2xl">
+                <div className="mb-6 flex items-center justify-between gap-4">
+                  <h2 className="text-[28px] font-semibold text-[#D5D6DA]">
                     Share board
                   </h2>
-
                   <button
                     type="button"
                     onClick={() => setShowShareModal(false)}
-                    className="absolute right-0 text-3xl text-gray-300"
+                    className="text-3xl leading-none text-[#D5D6DA] transition-colors duration-150 hover:text-white"
                     aria-label="Close share board"
                   >
                     ×
                   </button>
                 </div>
 
-                <div className="mb-6 rounded-xl bg-[#1D2125] p-4">
-                  <label className="mb-2 block text-sm font-semibold text-gray-300">
-                    Invite member by full name
-                  </label>
-                  <div className="flex gap-3">
-                    <input
-                      value={shareMemberName}
-                      onChange={(event) => {
-                        setShareMemberName(event.target.value);
-                        setShareError("");
-                        setShareSearchResults([]);
-                      }}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter") {
-                          event.preventDefault();
-                          void searchShareMembers();
+                <div className="mb-5 grid grid-cols-[minmax(0,1fr)_150px_94px] gap-3 max-md:grid-cols-1">
+                  <div className="min-w-0">
+                      <label className="sr-only">
+                        Email address or name
+                      </label>
+                      <input
+                        value={shareMemberName}
+                        onChange={(event) => {
+                          setShareMemberName(event.target.value);
+                          setShareError("");
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") {
+                            event.preventDefault();
+                            handleShareInvite();
+                          }
+                        }}
+                        placeholder="Email address or name"
+                        className="h-[60px] w-full min-w-0 rounded-md border border-[#8C96A3] bg-[#222428] px-4 text-lg text-white outline-none placeholder:text-[#AEB0B6] focus:border-[#85B8FF]"
+                      />
+                    </div>
+                    <div>
+                      <label className="sr-only">
+                        Role
+                      </label>
+                      <select
+                        value={shareInviteRole}
+                        onChange={(event) =>
+                          setShareInviteRole(event.target.value as ShareRole)
                         }
-                      }}
-                      placeholder="Manya Kothari"
-                      className="min-w-0 flex-1 rounded-lg border border-blue-400 bg-[#22272B] px-4 py-3 text-white outline-none placeholder:text-gray-400"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => void searchShareMembers()}
-                      disabled={!shareMemberName.trim() || isSearchingShareMembers}
-                      className="rounded-lg bg-[#579DFF] px-4 py-3 font-medium text-black hover:bg-[#85B8FF] disabled:cursor-not-allowed disabled:opacity-50"
-                    >
-                      {isSearchingShareMembers ? "Searching..." : "Search"}
-                    </button>
+                        className="h-[60px] w-full rounded-md border border-[#454B54] bg-[#2B2D33] px-4 text-lg font-semibold text-[#BFC3C9] outline-none focus:border-[#85B8FF]"
+                      >
+                        <option value="member">Member</option>
+                        <option value="observer">Observer</option>
+                        <option value="admin">Admin</option>
+                      </select>
+                    </div>
+                    <div className="flex items-end">
+                      <button
+                        type="button"
+                        onClick={handleShareInvite}
+                        disabled={!shareMemberName.trim()}
+                        className="h-[60px] w-full rounded-md bg-[#579DFF] px-5 text-lg font-semibold text-black transition-colors duration-150 hover:bg-[#85B8FF] disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        Share
+                      </button>
+                    </div>
                   </div>
 
                   {shareError && (
-                    <p className="mt-3 rounded-lg bg-red-950/40 px-3 py-2 text-sm text-red-200">
+                    <p className="rounded-2xl bg-[#341E24] px-4 py-3 text-sm text-[#F8B4C2]">
                       {shareError}
                     </p>
                   )}
 
-                  {shareSearchResults.length > 0 && (
-                    <div className="mt-4 space-y-2">
-                      {shareSearchResults.map((user) => {
-                        const isAlreadyMember = boardMembers.some(
-                          (member) => member.userId === user.id
-                        );
-
-                        return (
-                          <button
-                            key={user.id}
-                            type="button"
-                            onClick={() => void addShareMember(user)}
-                            disabled={isAlreadyMember || addingShareMemberId === user.id}
-                            className="flex w-full items-center gap-3 rounded-lg bg-[#3A3D44] px-3 py-2 text-left hover:bg-[#4A4D55] disabled:cursor-not-allowed disabled:opacity-60"
-                          >
-                            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#1D2125] text-sm font-bold text-[#85B8FF]">
-                              {getMemberInitials(user.name)}
-                            </span>
-                            <span className="min-w-0 flex-1">
-                              <span className="block truncate text-gray-200">
-                                {user.name ?? "Unnamed user"}
-                              </span>
-                              <span className="block truncate text-sm text-gray-400">
-                                {user.email}
-                              </span>
-                            </span>
-                            <span className="text-sm font-semibold text-[#85B8FF]">
-                              {isAlreadyMember
-                                ? "Added"
-                                : addingShareMemberId === user.id
-                                  ? "Adding..."
-                                  : "Add"}
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-
-                <p className="mb-4 text-lg font-semibold text-gray-300">
-                  Current members
-                </p>
-
-                <div className="space-y-3">
-                  {boardMembers.length === 0 ? (
-                    <p className="rounded-lg bg-[#3A3D44] px-3 py-3 text-gray-300">
-                      No board members
-                    </p>
-                  ) : (
-                    boardMembers.map((member) => (
-                      <div
-                        key={member.userId}
-                        className="flex items-center gap-3 rounded-lg bg-[#3A3D44] px-3 py-2"
-                      >
-                        <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-[#1D2125] text-base font-bold text-[#85B8FF]">
-                          {getMemberInitials(member.user.name)}
+                  <div className="mb-6 flex items-center justify-between gap-4 rounded-lg bg-[#25272D] p-3 max-md:flex-col max-md:items-start">
+                    <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+                      <div className="flex items-start gap-3">
+                        <div className="mt-1 flex h-10 w-10 items-center justify-center rounded bg-[#3A3D44] text-xl">
+                          🔗
                         </div>
-
-                        <div className="min-w-0 flex-1">
-                          <p className="truncate text-lg text-gray-200">
-                            {member.user.name ?? "Unnamed member"}
+                        <div>
+                          <p className="text-lg font-semibold text-[#D5D6DA]">
+                            Anyone with the link can join as a {shareLinkPermission}
                           </p>
-                          <p className="truncate text-sm text-gray-400">
-                            {member.user.email}
-                          </p>
-                          <p className="text-xs uppercase tracking-wide text-gray-500">
-                            {member.role ?? "member"}
+                          <div className="mt-1 text-base">
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await copyShareLink();
+                              }}
+                              className="text-[#579DFF] underline transition-colors duration-150 hover:text-[#85B8FF]"
+                            >
+                              Copy link
+                            </button>
+                            <span className="mx-1 text-[#AEB0B6]">-</span>
+                            <button
+                              type="button"
+                              onClick={deleteShareLink}
+                              className="text-[#579DFF] underline transition-colors duration-150 hover:text-[#85B8FF]"
+                            >
+                              Delete link
+                            </button>
+                          </div>
+                          <p className="mt-2 max-w-[440px] truncate text-xs text-[#8C96A3]">
+                            {shareLink || "Invite link is currently revoked."}
                           </p>
                         </div>
                       </div>
-                    ))
-                  )}
+
+                      <div className="min-w-[270px] rounded-md border border-[#454B54] bg-[#2B2D33] px-3 py-2">
+                        <label className="sr-only">Link role</label>
+                        <select
+                          value={shareLinkPermission}
+                          onChange={(event) =>
+                            setShareLinkPermission(event.target.value as ShareRole)
+                          }
+                          className="h-8 w-full bg-transparent text-base font-semibold text-[#BFC3C9] outline-none"
+                        >
+                          <option value="member">Anyone with the link can: Member</option>
+                          <option value="observer">Anyone with the link can: Observer</option>
+                          <option value="admin">Anyone with the link can: Admin</option>
+                        </select>
+                      </div>
+                    </div>
+
+                  </div>
+
+                <div className="mt-6">
+                  <div className="flex gap-6 border-b border-[#45484F]">
+                    <button
+                      type="button"
+                      onClick={() => setShareActiveTab("members")}
+                      className={`pb-2 text-lg font-semibold transition-colors duration-150 ${
+                        shareActiveTab === "members"
+                          ? "border-b-2 border-[#579DFF] text-[#579DFF]"
+                          : "text-[#AEB0B6] hover:text-white"
+                      }`}
+                    >
+                      Board members
+                      <span className="ml-2 inline-flex h-6 min-w-[24px] items-center justify-center rounded bg-[#D5D6DA] px-2 text-xs font-semibold text-[#1D2125]">
+                        {shareMembers.length}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShareActiveTab("requests")}
+                      className={`pb-2 text-lg font-semibold transition-colors duration-150 ${
+                        shareActiveTab === "requests"
+                          ? "border-b-2 border-[#579DFF] text-[#579DFF]"
+                          : "text-[#AEB0B6] hover:text-white"
+                      }`}
+                    >
+                      Join requests
+                      {shareJoinRequests.length > 0 && (
+                        <span className="ml-2 inline-flex h-6 min-w-[24px] items-center justify-center rounded bg-[#D5D6DA] px-2 text-xs font-semibold text-[#1D2125]">
+                          {shareJoinRequests.length}
+                        </span>
+                      )}
+                    </button>
+                  </div>
+
+                  <div className="mt-4 space-y-3">
+                    {shareActiveTab === "members" ? (
+                      shareMembers.length > 0 ? (
+                        shareMembers.map((member) => (
+                          <div
+                            key={member.id}
+                            className="flex flex-col gap-3 rounded-lg px-1 py-2 sm:flex-row sm:items-center"
+                          >
+                            <div className="flex min-w-0 flex-1 items-center gap-3">
+                              <div className="flex h-12 w-12 items-center justify-center rounded-full bg-[#2E3B5A] text-sm font-semibold text-[#D8E1FF]">
+                                {member.avatar ? (
+                                  <img
+                                    src={member.avatar}
+                                    alt={member.name}
+                                    className="h-12 w-12 rounded-full"
+                                  />
+                                ) : (
+                                  getMemberInitials(member.name)
+                                )}
+                              </div>
+                              <div className="min-w-0">
+                                <p className="truncate text-lg font-semibold text-[#D5D6DA]">
+                                  {member.name}
+                                  {member.isCurrentUser ? " (you)" : ""}
+                                </p>
+                                <p className="truncate text-sm text-[#AEB0B6]">
+                                  @{member.username}
+                                </p>
+                                <p className="mt-0.5 text-sm text-[#AEB0B6]">
+                                  {member.subtitle ?? member.role}
+                                </p>
+                              </div>
+                            </div>
+                            <div className="min-w-[170px]">
+                              <label className="sr-only">Role</label>
+                              <select
+                                value={member.role}
+                                onChange={(event) =>
+                                  updateShareMemberRole(
+                                    member.id,
+                                    event.target.value as ShareRole
+                                  )
+                                }
+                                className="h-12 w-full rounded-md border border-[#454B54] bg-[#2B2D33] px-3 text-base font-semibold text-[#BFC3C9] outline-none focus:border-[#85B8FF]"
+                              >
+                                <option value="member">Member</option>
+                                <option value="observer">Observer</option>
+                                <option value="admin">Admin</option>
+                              </select>
+                            </div>
+                          </div>
+                        ))
+                      ) : (
+                        <div className="rounded-3xl border border-dashed border-[#3B4258] bg-[#161A21] p-6 text-center text-sm text-[#A3AFC8]">
+                          No board members yet. Invite people to add them here.
+                        </div>
+                      )
+                    ) : shareJoinRequests.length > 0 ? (
+                      shareJoinRequests.map((request) => (
+                        <div
+                          key={request.id}
+                          className="flex flex-col gap-3 rounded-3xl border border-[#2D3448] bg-[#171C24] p-4 sm:flex-row sm:items-center sm:justify-between"
+                        >
+                          <div>
+                            <p className="text-sm font-semibold text-white">
+                              {request.name}
+                            </p>
+                            <p className="text-xs text-[#95A1C4]">
+                              @{request.username}
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap gap-2">
+                            <button
+                              type="button"
+                              onClick={() => approveJoinRequest(request)}
+                              className="rounded-xl bg-[#5C97FF] px-4 py-2 text-sm font-semibold text-[#0A1B3A] transition hover:bg-[#81AEFF]"
+                            >
+                              Approve
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => rejectJoinRequest(request.id)}
+                              className="rounded-xl border border-[#3C4458] bg-[#1E232C] px-4 py-2 text-sm font-semibold text-white transition hover:bg-[#2E344B]"
+                            >
+                              Reject
+                            </button>
+                          </div>
+                        </div>
+                      ))
+                    ) : (
+                      <div className="rounded-3xl border border-dashed border-[#3B4258] bg-[#161A21] p-6 text-center text-sm text-[#A3AFC8]">
+                        No join requests at this time.
+                      </div>
+                    )}
+                  </div>
                 </div>
+
+                {shareToast && (
+                  <div className="mt-4 rounded-3xl bg-[#264E9A] px-4 py-3 text-sm font-semibold text-white shadow-xl">
+                    {shareToast}
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -5146,7 +8303,9 @@ export default function HomePage({
                     filteredBoardMembers.map((member, index) => (
                       <div
                         key={member.userId}
-                        onClick={() => void assignMemberToSelectedCard(member)}
+                        onClick={async () => {
+                          await assignMemberToSelectedCard(member);
+                        }}
                         className="
           bg-[#3A3D44]
           rounded-lg
@@ -5180,6 +8339,903 @@ export default function HomePage({
 
             </div>
           )}
+          {activeProfileModal === "edit" && (
+            <div className="fixed inset-0 z-[1000] flex items-center justify-center bg-black/60">
+              <div className="w-[520px] overflow-hidden rounded-2xl bg-[#282A2E] text-[#D5D6DA] shadow-2xl">
+                <div className="flex items-center justify-between border-b border-[#45484F] px-6 py-4">
+                  <h2 className="text-2xl font-bold">Edit profile info</h2>
+                  <button
+                    type="button"
+                    onClick={() => setActiveProfileModal(null)}
+                    className="text-3xl leading-none text-[#AEB0B6] hover:text-white"
+                    aria-label="Close edit profile modal"
+                  >
+                    x
+                  </button>
+                </div>
+
+                <div className="space-y-5 px-6 py-6">
+                  <div className="flex items-center gap-4">
+                    {user?.imageUrl ? (
+                      <img
+                        src={user.imageUrl}
+                        alt={currentUserName}
+                        className="h-20 w-20 rounded-full"
+                      />
+                    ) : (
+                      <span className="flex h-20 w-20 items-center justify-center rounded-full bg-[#579DFF] text-2xl font-bold text-[#092957]">
+                        {currentUserInitials}
+                      </span>
+                    )}
+                    <div>
+                      <p className="text-xl font-semibold">{currentUserEmail}</p>
+                      <p className="text-base text-[#AEB0B6]">
+                        Visible to members of this board
+                      </p>
+                    </div>
+                  </div>
+
+                  <label className="block">
+                    <span className="mb-2 block text-base font-semibold">
+                      Display name
+                    </span>
+                    <input
+                      value={profileDraftName}
+                      onChange={(event) =>
+                        setProfileDraftName(event.target.value)
+                      }
+                      className="w-full rounded-lg border border-[#85B8FF] bg-[#1D2125] px-4 py-3 text-white outline-none"
+                    />
+                  </label>
+
+                  <label className="block">
+                    <span className="mb-2 block text-base font-semibold">
+                      About
+                    </span>
+                    <textarea
+                      value={profileDraftBio}
+                      onChange={(event) => setProfileDraftBio(event.target.value)}
+                      rows={4}
+                      className="w-full resize-none rounded-lg border border-[#3F4654] bg-[#1D2125] px-4 py-3 text-white outline-none focus:border-[#85B8FF]"
+                    />
+                  </label>
+
+                  <div className="flex justify-end gap-3 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setActiveProfileModal(null)}
+                      className="rounded-lg px-4 py-2 text-[#D5D6DA] hover:bg-[#3B444D]"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveProfileModal(null)}
+                      className="rounded-lg bg-[#579DFF] px-5 py-2 font-semibold text-black hover:bg-[#85B8FF]"
+                    >
+                      Save
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {activeProfileModal === "activity" && (
+            <div className="fixed inset-0 z-[1000] flex items-center justify-center bg-black/60">
+              <div className="w-[560px] rounded-2xl bg-[#282A2E] p-6 text-[#D5D6DA] shadow-2xl">
+                <div className="mb-5 flex items-center justify-between">
+                  <h2 className="text-2xl font-bold">Member activity</h2>
+                  <button
+                    type="button"
+                    onClick={() => setActiveProfileModal(null)}
+                    className="text-3xl leading-none text-[#AEB0B6] hover:text-white"
+                    aria-label="Close member activity modal"
+                  >
+                    x
+                  </button>
+                </div>
+
+                <div className="mb-6 flex items-center gap-4 rounded-xl bg-[#1D2125] p-4">
+                  <span className="flex h-14 w-14 items-center justify-center rounded-full bg-[#D8B5EE] text-lg font-bold text-[#092957]">
+                    {currentUserInitials}
+                  </span>
+                  <div>
+                    <p className="text-xl font-semibold">{currentUserName}</p>
+                    <p className="text-base text-[#AEB0B6]">
+                      {currentUserHandle}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="space-y-3">
+                  <div className="rounded-lg border border-[#3F4654] bg-[#22272B] px-4 py-3">
+                    Joined board workspace activity
+                  </div>
+                  <div className="rounded-lg border border-[#3F4654] bg-[#22272B] px-4 py-3">
+                    Has access to {boardData.length} visible lists on {boardTitle}
+                  </div>
+                  <div className="rounded-lg border border-[#3F4654] bg-[#22272B] px-4 py-3">
+                    Assigned cards:{" "}
+                    {boardData.reduce(
+                      (count, column) =>
+                        count +
+                        column.cards.filter(
+                          (card) => card.assigneeId === currentUserId
+                        ).length,
+                      0
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {showArchivedInbox && (
+            <div className="fixed inset-0 z-[1000] flex items-center justify-center bg-black/60">
+              <div className="max-h-[80vh] w-[min(740px,calc(100vw-24px))] overflow-y-auto rounded-xl bg-[#1F2024] p-5 text-[#D5D6DA] shadow-2xl">
+                <div className="mb-5 flex items-center justify-between">
+                  <h2 className="text-[32px] font-bold tracking-tight">
+                    Inbox - Archived Cards
+                  </h2>
+                  <button
+                    type="button"
+                    onClick={() => setShowArchivedInbox(false)}
+                    className="text-2xl leading-none text-[#D5D6DA] transition-colors duration-150 hover:text-white"
+                    aria-label="Close archived cards"
+                  >
+                    ×
+                  </button>
+                </div>
+                <div className="relative mb-4">
+                  <span className="absolute left-3 top-1/2 -translate-y-1/2 text-lg text-[#AEB0B6]">
+                    ⌕
+                  </span>
+                  <input
+                    value={archivedInboxSearch}
+                    onChange={(event) => setArchivedInboxSearch(event.target.value)}
+                    placeholder="Search archived cards"
+                    className="h-11 w-full rounded-lg border border-[#8C96A3] bg-transparent pl-9 pr-3 text-sm text-[#D5D6DA] outline-none placeholder:text-[#AEB0B6] focus:border-[#85B8FF]"
+                  />
+                </div>
+
+                <h3 className="mb-3 text-sm font-bold text-[#AEB0B6]">
+                  Older than 14 days
+                </h3>
+
+                <div className="space-y-2.5">
+                  {(archivedInboxQuery.data?.cards ?? [])
+                    .filter((card) =>
+                      card.title
+                        .toLowerCase()
+                        .includes(archivedInboxSearch.toLowerCase())
+                    ).length > 0 ? (
+                    (archivedInboxQuery.data?.cards ?? [])
+                      .filter((card) =>
+                        card.title
+                          .toLowerCase()
+                          .includes(archivedInboxSearch.toLowerCase())
+                      )
+                      .map((card) => (
+                        <div
+                          key={card.id}
+                          className="w-full max-w-[360px] rounded-[10px] bg-[#303238] p-2.5 transition duration-150 hover:scale-[1.01]"
+                        >
+                          <div className="min-h-[70px] rounded-[10px] bg-[#24262B] px-3 py-3 shadow">
+                            <div className="flex items-center gap-2 text-base">
+                              <span className="flex h-5 w-5 items-center justify-center rounded-full bg-[#9BD54A] text-xs font-bold text-[#1D2125]">
+                                ✓
+                              </span>
+                              <span className="font-semibold">{card.title}</span>
+                            </div>
+                            <div className="mt-3 flex items-center gap-2 pl-7 text-[13px] font-semibold text-[#AEB0B6]">
+                              <span>▤</span>
+                              <span>Archived</span>
+                            </div>
+                          </div>
+                          <div className="mt-2 flex items-center gap-3 px-2 text-sm font-bold text-[#BFC3C9]">
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await restoreArchivedInboxCard(card.id);
+                              }}
+                              className="transition-colors duration-150 hover:text-white"
+                            >
+                              Restore
+                            </button>
+                            <span>•</span>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await deleteArchivedInboxCard(card.id);
+                              }}
+                              className="transition-colors duration-150 hover:text-white"
+                            >
+                              Delete
+                            </button>
+                          </div>
+                        </div>
+                      ))
+                  ) : (
+                    <p className="w-full max-w-[360px] rounded-[10px] bg-[#303238] px-3 py-4 text-center text-sm text-[#AEB0B6]">
+                      {archivedInboxQuery.isLoading
+                        ? "Loading archived cards..."
+                        : "No archived Inbox cards."}
+                    </p>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {showInboxBackgroundPicker && (
+            <ChangeBackgroundPanel
+              selection={boardBackgroundSelection}
+              onSelect={handleBoardBackgroundSelect}
+              onClose={() => setShowInboxBackgroundPicker(false)}
+            />
+          )}
+
+          {showBoardBackgroundDrawer && (
+            <ChangeBackgroundDrawer
+              selection={boardBackgroundSelection}
+              onSelect={handleBoardBackgroundSelect}
+              onClose={() => setShowBoardBackgroundDrawer(false)}
+            />
+          )}
+
+          {false && showInboxBackgroundPicker && (
+            <div className="fixed inset-0 z-[1000] flex items-center justify-center bg-black/60">
+              <div className="w-[420px] rounded-2xl bg-[#282A2E] p-5 text-[#D5D6DA] shadow-2xl">
+                <div className="mb-5 flex items-center justify-between">
+                  <h2 className="text-2xl font-bold">Change background</h2>
+                  <button
+                    type="button"
+                    onClick={() => setShowInboxBackgroundPicker(false)}
+                    className="text-3xl leading-none text-[#AEB0B6] hover:text-white"
+                    aria-label="Close background picker"
+                  >
+                    ×
+                  </button>
+                </div>
+                <div className="grid grid-cols-4 gap-3">
+                  {[
+                    "#183153",
+                    "#0F3D32",
+                    "#4C1D95",
+                    "#7F1D1D",
+                    "#172554",
+                    "#3F2A12",
+                    "#1F2937",
+                    "#14532D",
+                  ].map((color) => (
+                    <button
+                      key={color}
+                      type="button"
+                      onClick={() => {
+                        setInboxBackgroundColor(color);
+                        setShowInboxBackgroundPicker(false);
+                      }}
+                      className={`h-16 rounded-lg border-2 ${
+                        inboxBackgroundColor === color
+                          ? "border-[#85B8FF]"
+                          : "border-transparent"
+                      }`}
+                      style={{ backgroundColor: color }}
+                      aria-label={`Use ${color} background`}
+                    />
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {showInboxSettings && (
+            <div className="fixed inset-0 z-[1000] flex items-center justify-center bg-black/60">
+              <div className="w-[440px] rounded-2xl bg-[#282A2E] p-6 text-[#D5D6DA] shadow-2xl">
+                <div className="mb-5 flex items-center justify-between">
+                  <h2 className="text-2xl font-bold">Inbox settings</h2>
+                  <button
+                    type="button"
+                    onClick={() => setShowInboxSettings(false)}
+                    className="text-3xl leading-none text-[#AEB0B6] hover:text-white"
+                    aria-label="Close Inbox settings"
+                  >
+                    ×
+                  </button>
+                </div>
+                <div className="space-y-4 text-lg text-[#C7C9CE]">
+                  <label className="flex items-center justify-between rounded-lg bg-[#1D2125] px-4 py-3">
+                    <span>Show completed card badges</span>
+                    <input type="checkbox" defaultChecked className="h-5 w-5" />
+                  </label>
+                  <label className="flex items-center justify-between rounded-lg bg-[#1D2125] px-4 py-3">
+                    <span>Keep Inbox private</span>
+                    <input type="checkbox" defaultChecked className="h-5 w-5" />
+                  </label>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {activeInboxAddFromDialog && (
+            <div className="fixed inset-0 z-[1000] flex items-center justify-center bg-black/60">
+              <div className="w-[440px] overflow-hidden rounded-xl bg-[#282A2E] text-[#D5D6DA] shadow-2xl">
+                <div className="relative flex h-[68px] items-center justify-center px-5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveInboxAddFromDialog(null);
+                      setShowInboxMenu(true);
+                      setActiveInboxSubmenu("addFrom");
+                    }}
+                    className="absolute left-4 flex h-10 w-10 items-center justify-center rounded-lg text-3xl text-[#D5D6DA] hover:bg-[#3B3D42]"
+                    aria-label="Back to Add from menu"
+                  >
+                    {"<"}
+                  </button>
+                  <h2 className="text-[22px] font-bold text-[#BFC3C9]">
+                    {activeInboxAddFromDialog === "email"
+                      ? "Add from email"
+                      : activeInboxAddFromDialog === "webpages"
+                        ? "Add from webpages"
+                        : activeInboxAddFromDialog === "slack"
+                          ? "Add from Slack"
+                          : "Add from Microsoft Teams"}
+                  </h2>
+                  <button
+                    type="button"
+                    onClick={() => setActiveInboxAddFromDialog(null)}
+                    className="absolute right-4 flex h-10 w-10 items-center justify-center rounded-lg text-3xl text-[#D5D6DA] hover:bg-[#3B3D42]"
+                    aria-label="Close Add from dialog"
+                  >
+                    ×
+                  </button>
+                </div>
+
+                <div className="px-4 pb-5">
+                  <div className="h-[236px] overflow-hidden bg-[#DCEEFF]">
+                    {activeInboxAddFromDialog === "email" ? (
+                      <div className="relative h-full bg-[linear-gradient(90deg,#D9ECFF_0%,#F6FAFF_32%,#FFFFFF_72%,#D9ECFF_100%)]">
+                        <div className="absolute left-0 top-0 h-full w-16 bg-[#E6F4FF]">
+                          {[0, 1, 2, 3].map((item) => (
+                            <span
+                              key={item}
+                              className="mx-auto mt-5 block h-2 w-8 rounded bg-[#B6D9F7]"
+                            />
+                          ))}
+                        </div>
+                        <div className="absolute left-[86px] top-8 h-[190px] w-[280px] rounded-md bg-white shadow-xl">
+                          <div className="h-8 rounded-t-md bg-[#F1F2F4]" />
+                          <div className="px-5 py-4">
+                            <div className="mb-3 text-xs text-[#172B4D]">
+                              To: inbox@app.trello.co
+                            </div>
+                            <div className="mb-3 h-3 w-44 rounded bg-[#D9DDE3]" />
+                            <div className="mb-3 h-3 w-56 rounded bg-[#D9DDE3]" />
+                            <div className="mb-3 h-3 w-48 rounded bg-[#D9DDE3]" />
+                            <div className="h-3 w-32 rounded bg-[#D9DDE3]" />
+                          </div>
+                        </div>
+                      </div>
+                    ) : activeInboxAddFromDialog === "webpages" ? (
+                      <div className="relative h-full bg-[linear-gradient(135deg,#5EA6F7,#BDE4FF)]">
+                        <div className="absolute left-0 top-16 h-[172px] w-[240px] bg-[linear-gradient(135deg,#26005F,#772AE8,#281279)]">
+                          <div className="absolute top-0 h-8 w-full bg-white/90" />
+                          <div className="absolute bottom-10 left-12 text-2xl font-black leading-tight text-white">
+                            Annual
+                            <br />
+                            conference
+                          </div>
+                        </div>
+                        <div className="absolute right-0 top-16 h-[172px] w-[210px] bg-[#F7FAFC] p-3">
+                          <div className="mb-3 rounded bg-[#E9F3FF] p-3">
+                            <div className="mb-2 h-3 rounded bg-white" />
+                            <div className="h-12 rounded bg-white" />
+                          </div>
+                          <div className="rounded bg-[#F97316]/40 p-3">
+                            <div className="mb-2 h-3 rounded bg-white" />
+                            <div className="h-14 rounded bg-white" />
+                          </div>
+                        </div>
+                      </div>
+                    ) : activeInboxAddFromDialog === "slack" ? (
+                      <div className="relative h-full bg-[linear-gradient(135deg,#4A154B,#1264A3)] p-6">
+                        <div className="rounded-xl bg-[#1D2125] p-5 shadow-xl">
+                          <div className="mb-4 flex items-center gap-3">
+                            <span className="grid grid-cols-2 gap-1">
+                              <span className="h-3 w-3 rounded bg-[#36C5F0]" />
+                              <span className="h-3 w-3 rounded bg-[#2EB67D]" />
+                              <span className="h-3 w-3 rounded bg-[#ECB22E]" />
+                              <span className="h-3 w-3 rounded bg-[#E01E5A]" />
+                            </span>
+                            <span className="font-bold text-white">Slack</span>
+                          </div>
+                          <div className="mb-3 rounded-lg bg-[#2F3136] p-3 text-sm">
+                            Save this message to Trello Inbox.
+                          </div>
+                          <div className="rounded-lg bg-[#2F3136] p-3 text-sm">
+                            Add follow-up as a card.
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="relative h-full bg-[linear-gradient(135deg,#FFD3A8,#D8ECFF)]">
+                        <div className="absolute left-5 top-8 h-[170px] w-[220px] rounded bg-white shadow-xl">
+                          <div className="h-8 rounded-t bg-[#F1F2F4]" />
+                          <div className="p-4">
+                            <div className="mb-3 h-3 rounded bg-[#D9DDE3]" />
+                            <div className="mb-3 h-3 w-44 rounded bg-[#D9DDE3]" />
+                            <div className="h-16 rounded bg-[#EEF2F7]" />
+                          </div>
+                        </div>
+                        <div className="absolute right-5 top-8 h-[170px] w-[150px] rounded bg-[#E9F3FF] p-4 shadow-xl">
+                          <div className="mb-3 text-sm font-bold text-[#172B4D]">
+                            My to-do list
+                          </div>
+                          <div className="rounded bg-white p-3 text-xs text-[#172B4D]">
+                            Share about the new Teams feature
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {activeInboxAddFromDialog === "email" ? (
+                    <div className="pt-9">
+                      <p className="mb-5 text-[20px] font-bold text-[#C7C9CE]">
+                        Add a card to your Inbox by emailing
+                      </p>
+                      <div className="mb-4 flex items-center gap-3">
+                        <a
+                          href="mailto:inbox@app.trello.com"
+                          className="text-[22px] text-[#85B8FF] underline"
+                        >
+                          inbox@app.trello.com
+                        </a>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await navigator.clipboard.writeText(
+                              "inbox@app.trello.com"
+                            );
+                          }}
+                          className="text-2xl text-[#AEB0B6] hover:text-white"
+                          aria-label="Copy Inbox email"
+                        >
+                          ▣
+                        </button>
+                      </div>
+                      <p className="mb-5 text-[19px] font-semibold leading-7 text-[#AEB0B6]">
+                        Make sure to send from the email address associated with
+                        your Trello account.
+                      </p>
+                      <div className="h-px bg-[#45484F]" />
+                      <button
+                        type="button"
+                        className="mt-3 h-12 w-full rounded-lg border border-[#45484F] text-[20px] font-bold text-[#BFC3C9] hover:bg-[#3B3D42]"
+                      >
+                        More options
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="pt-7">
+                      <p className="mb-5 text-[22px] font-semibold leading-8 text-[#D5D6DA]">
+                        {activeInboxAddFromDialog === "webpages"
+                          ? "Turn any page into a Trello card - capture tasks without leaving your browser."
+                          : activeInboxAddFromDialog === "slack"
+                            ? "Connect your account to save messages from Slack to your Inbox."
+                            : "Connect your account to save messages from Microsoft Teams to your Inbox."}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          window.open(
+                            activeInboxAddFromDialog === "webpages"
+                              ? "https://chromewebstore.google.com/detail/trello-organize-anything/fpilkigbpojchhacaiolkoeofkhedeip"
+                              : activeInboxAddFromDialog === "slack"
+                                ? "https://slack.com/signin?redir=%2Fapp_redirect%3Fapp%3DA074YH40Z#/signin"
+                                : "https://www.microsoft.com/microsoft-teams/log-in",
+                            "_blank",
+                            "noopener,noreferrer"
+                          )
+                        }
+                        className="mb-5 inline-flex items-center gap-3 rounded-lg bg-[#579DFF] px-5 py-3 text-[22px] font-medium text-[#092957] hover:bg-[#85B8FF]"
+                      >
+                        {activeInboxAddFromDialog === "webpages"
+                          ? "Get the Chrome extension"
+                          : activeInboxAddFromDialog === "slack"
+                            ? "Open in Slack"
+                            : "Open in Teams"}
+                        <svg viewBox="0 0 24 24" className="h-6 w-6" aria-hidden="true">
+                          <path d="M8 6h10v10M18 6 7 17M14 18H6V10" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" />
+                        </svg>
+                      </button>
+                      {activeInboxAddFromDialog !== "teams" && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            window.open(
+                              activeInboxAddFromDialog === "webpages"
+                                ? "https://support.atlassian.com/trello/docs/trello-browser-extension/"
+                                : "https://support.atlassian.com/trello/docs/the-trello-app-for-slack/",
+                              "_blank",
+                              "noopener,noreferrer"
+                            )
+                          }
+                          className="flex items-center gap-3 text-[20px] text-[#85B8FF] underline hover:text-[#CCE5FF]"
+                        >
+                          {activeInboxAddFromDialog === "webpages"
+                            ? "More about the Trello extension"
+                            : "How to connect Trello and Slack"}
+                          <span className="inline-flex h-6 w-6 items-center justify-center rounded border border-[#AEB0B6]">
+                            <svg viewBox="0 0 24 24" className="h-4 w-4" aria-hidden="true">
+                              <path d="M8 6h10v10M18 6 7 17M14 18H6V10" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" />
+                            </svg>
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {activeTodoProvider && (
+            activeTodoProvider === "google" || activeTodoProvider === "slack" ? (
+              <div className="fixed inset-0 z-[1000] flex items-center justify-center bg-black/60 px-4">
+                <div className="relative w-full max-w-[1050px] overflow-hidden rounded-xl bg-[#282A2E] text-[#D5D6DA] shadow-2xl">
+                  <div className="relative flex h-[72px] items-center justify-center px-6">
+                    <h2 className="text-[22px] font-bold text-[#B8BAC0]">
+                      {activeTodoProvider === "google"
+                        ? "Add from webpages"
+                        : "Add from Slack"}
+                    </h2>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTodoProvider(null)}
+                      className="absolute right-5 top-1/2 flex h-10 w-10 -translate-y-1/2 items-center justify-center rounded-full text-4xl leading-none text-[#C7C9CE] hover:bg-[#3B3D42] hover:text-white"
+                      aria-label="Close integration modal"
+                    >
+                      x
+                    </button>
+                  </div>
+
+                  <div className="mx-5 h-[590px] overflow-hidden bg-[#8BC8FF]">
+                    {activeTodoProvider === "google" ? (
+                      <div className="relative h-full bg-[linear-gradient(180deg,#76B9F7_0%,#A7D8FF_100%)]">
+                        <div className="absolute left-0 top-[110px] h-[440px] w-[48%] overflow-hidden bg-[linear-gradient(135deg,#13084C_0%,#6825D6_50%,#281279_100%)] shadow-2xl">
+                          <div className="absolute left-0 top-0 h-24 w-full bg-white/90" />
+                          <div className="absolute left-10 top-36 text-2xl font-bold tracking-[0.2em] text-white/80">
+                            SCHEDULE&nbsp;&nbsp;&nbsp; FAQ&nbsp;&nbsp;&nbsp; REGISTER
+                          </div>
+                          <div className="absolute bottom-16 left-16 text-6xl font-black leading-tight text-white">
+                            Annual
+                            <br />
+                            conference
+                          </div>
+                        </div>
+
+                        <div className="absolute left-[240px] top-[165px] w-[300px] rounded bg-white p-3 text-[#5E6C84] shadow-2xl">
+                          <div className="mb-3 flex items-center justify-between">
+                            <span className="rounded-full bg-[#36B37E] px-2 py-1 text-xs font-bold text-white">
+                              Saved to your Trello
+                            </span>
+                            <span className="text-xl">x</span>
+                          </div>
+                          <div className="mb-2 h-9 rounded border border-[#DFE1E6] px-3 py-2 text-sm">
+                            add comment...
+                          </div>
+                          <div className="rounded border border-[#DFE1E6] py-2 text-center text-sm font-semibold">
+                            Add comment to card
+                          </div>
+                        </div>
+
+                        <div className="absolute left-[382px] top-[178px] h-28 w-28 rotate-[-22deg] bg-white shadow-2xl [clip-path:polygon(0_0,100%_52%,58%_62%,72%_100%,52%_100%,39%_65%,0_88%)]" />
+
+                        <div className="absolute right-6 top-[105px] h-[455px] w-[43%] rounded-xl bg-[#F7FAFC] p-5 shadow-2xl">
+                          <div className="mb-5 flex items-center gap-3 text-[#172B4D]">
+                            <span className="grid grid-cols-2 gap-1">
+                              <span className="h-2 w-2 rounded-sm bg-[#6B778C]" />
+                              <span className="h-2 w-2 rounded-sm bg-[#6B778C]" />
+                              <span className="h-2 w-2 rounded-sm bg-[#6B778C]" />
+                              <span className="h-2 w-2 rounded-sm bg-[#6B778C]" />
+                            </span>
+                            <span className="rounded bg-[#0C66E4] px-2 py-1 text-sm font-bold text-white">
+                              ||
+                            </span>
+                            <span className="font-bold">Trello</span>
+                          </div>
+                          <div className="grid h-[365px] grid-cols-[1fr_1.25fr] gap-4">
+                            <div className="rounded-lg bg-[#E9F3FF] p-4">
+                              <h3 className="mb-4 font-bold text-[#172B4D]">
+                                Inbox
+                              </h3>
+                              <div className="mb-4 h-9 rounded bg-white px-3 py-2 text-sm text-[#6B778C] shadow">
+                                Add a card
+                              </div>
+                              <div className="rounded bg-white p-3 text-sm text-[#172B4D] shadow">
+                                Draft agenda for client meeting
+                                <div className="mt-3 text-xs text-[#6B778C]">
+                                  Client Acme Inc Agenda
+                                </div>
+                              </div>
+                            </div>
+                            <div className="rounded-lg bg-[linear-gradient(135deg,#FEE3C7,#F97316)] p-4">
+                              <h3 className="mb-4 font-bold text-[#172B4D]">
+                                Personal Task Board
+                              </h3>
+                              <div className="rounded bg-white/90 p-3 text-sm text-[#172B4D] shadow">
+                                Gather project requirements for robotics projects
+                              </div>
+                              <div className="mt-4 rounded bg-white/90 p-3 text-sm text-[#172B4D] shadow">
+                                + Add a card
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="relative h-full bg-[linear-gradient(135deg,#25113F_0%,#4A154B_42%,#1264A3_100%)]">
+                        <div className="absolute left-12 top-12 h-[500px] w-[46%] rounded-2xl bg-[#1D2125] p-8 shadow-2xl">
+                          <div className="mb-8 flex items-center gap-4">
+                            <span className="grid grid-cols-2 gap-2">
+                              <span className="h-5 w-5 rounded bg-[#36C5F0]" />
+                              <span className="h-5 w-5 rounded bg-[#2EB67D]" />
+                              <span className="h-5 w-5 rounded bg-[#ECB22E]" />
+                              <span className="h-5 w-5 rounded bg-[#E01E5A]" />
+                            </span>
+                            <span className="text-3xl font-bold text-white">
+                              Slack
+                            </span>
+                          </div>
+                          {[
+                            "Can you turn this launch note into a card?",
+                            "Save this customer follow-up for later.",
+                            "Add the weekly update to Trello Inbox.",
+                          ].map((message, index) => (
+                            <div
+                              key={message}
+                              className="mb-5 rounded-xl bg-[#2F3136] p-4"
+                            >
+                              <div className="mb-3 flex items-center gap-3">
+                                <span className={`h-9 w-9 rounded-full ${
+                                  index === 0
+                                    ? "bg-[#36C5F0]"
+                                    : index === 1
+                                      ? "bg-[#ECB22E]"
+                                      : "bg-[#E01E5A]"
+                                }`} />
+                                <span className="font-bold text-white">
+                                  Teammate
+                                </span>
+                              </div>
+                              <p className="text-[#D5D6DA]">{message}</p>
+                            </div>
+                          ))}
+                        </div>
+
+                        <div className="absolute right-16 top-24 h-[420px] w-[38%] rounded-2xl bg-[#F7FAFC] p-6 shadow-2xl">
+                          <div className="mb-5 flex items-center gap-3">
+                            <span className="rounded bg-[#0C66E4] px-3 py-2 text-sm font-bold text-white">
+                              ||
+                            </span>
+                            <span className="text-xl font-bold text-[#172B4D]">
+                              Trello Inbox
+                            </span>
+                          </div>
+                          <div className="rounded-xl bg-[#E9F3FF] p-5">
+                            <div className="mb-4 rounded bg-white p-4 text-[#172B4D] shadow">
+                              Launch note
+                              <div className="mt-3 text-sm text-[#6B778C]">
+                                Saved from Slack
+                              </div>
+                            </div>
+                            <div className="rounded bg-white p-4 text-[#172B4D] shadow">
+                              Customer follow-up
+                              <div className="mt-3 text-sm text-[#6B778C]">
+                                Saved from Slack
+                              </div>
+                            </div>
+                          </div>
+                          <div className="mt-5 rounded-lg bg-[#36B37E] px-4 py-3 text-center font-bold text-white">
+                            Message saved to Inbox
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="px-5 pb-6 pt-6">
+                    <p className="mb-5 text-[22px] font-semibold leading-8 text-[#D5D6DA]">
+                      {activeTodoProvider === "google"
+                        ? "Turn any page into a Trello card - capture tasks without leaving your browser."
+                        : "Connect your account to save messages from Slack to your Inbox."}
+                    </p>
+
+                    <div className="flex flex-col items-start gap-5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          window.open(
+                            activeTodoProvider === "google"
+                              ? "https://chromewebstore.google.com/detail/trello-organize-anything/fpilkigbpojchhacaiolkoeofkhedeip"
+                              : "https://slack.com/signin?redir=%2Fapp_redirect%3Fapp%3DA074YH40Z#/signin",
+                            "_blank",
+                            "noopener,noreferrer"
+                          )
+                        }
+                        className="inline-flex items-center gap-3 rounded-md bg-[#579DFF] px-5 py-3 text-xl font-medium text-[#092957] hover:bg-[#85B8FF]"
+                      >
+                        {activeTodoProvider === "google"
+                          ? "Get the Chrome extension"
+                          : "Open in Slack"}
+                        <svg
+                          viewBox="0 0 24 24"
+                          className="h-6 w-6"
+                          aria-hidden="true"
+                        >
+                          <path
+                            d="M8 6h10v10"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            strokeWidth="2"
+                          />
+                          <path
+                            d="M18 6 7 17"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeLinecap="round"
+                            strokeWidth="2"
+                          />
+                          <path
+                            d="M14 18H6V10"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            strokeWidth="2"
+                          />
+                        </svg>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          window.open(
+                            activeTodoProvider === "google"
+                              ? "https://support.atlassian.com/trello/docs/trello-browser-extension/"
+                              : "https://support.atlassian.com/trello/docs/the-trello-app-for-slack/",
+                            "_blank",
+                            "noopener,noreferrer"
+                          )
+                        }
+                        className="inline-flex items-center gap-3 text-xl text-[#85B8FF] underline hover:text-[#CCE5FF]"
+                      >
+                        {activeTodoProvider === "google"
+                          ? "More about the Trello extension"
+                          : "How to connect Trello and Slack"}
+                        <span
+                          className="inline-flex h-6 w-6 items-center justify-center rounded border border-[#AEB0B6] text-sm no-underline"
+                          aria-hidden="true"
+                        >
+                          <svg viewBox="0 0 24 24" className="h-4 w-4">
+                            <path
+                              d="M8 6h10v10"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                              strokeWidth="2"
+                            />
+                            <path
+                              d="M18 6 7 17"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeLinecap="round"
+                              strokeWidth="2"
+                            />
+                            <path
+                              d="M14 18H6V10"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                              strokeWidth="2"
+                            />
+                          </svg>
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="fixed inset-0 z-[1000] flex items-center justify-center bg-black/60">
+                <div className="w-[500px] overflow-hidden rounded-2xl bg-[#282A2E] text-[#D5D6DA] shadow-2xl">
+                  <div className="flex items-center justify-between border-b border-[#45484F] px-6 py-4">
+                    <h2 className="text-2xl font-bold">
+                      {integrationDisplay[activeTodoProvider].label}
+                    </h2>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTodoProvider(null)}
+                      className="text-3xl leading-none text-[#AEB0B6] hover:text-white"
+                      aria-label="Close integration modal"
+                    >
+                      x
+                    </button>
+                  </div>
+
+                  <div className="px-6 py-7">
+                    <div className="mb-6 flex items-center gap-5">
+                      <span
+                        className={`flex h-20 w-20 items-center justify-center rounded-full border bg-[#172236] text-4xl font-bold ${integrationDisplay[activeTodoProvider].border} ${integrationDisplay[activeTodoProvider].text}`}
+                      >
+                        {integrationDisplay[activeTodoProvider].shortLabel}
+                      </span>
+                      <div>
+                        <p className="text-xl font-bold">
+                          {activeIntegration?.isConnected
+                            ? "Connected"
+                            : "Not connected"}
+                        </p>
+                        <p className="mt-1 text-base text-[#AEB0B6]">
+                          {integrationDisplay[activeTodoProvider].description}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl bg-[#1D2125] p-4 text-base leading-7 text-[#C7C9CE]">
+                      This setup screen is ready for the future integration flow.
+                      No external account is contacted yet.
+                    </div>
+
+                    <div className="mt-6 flex justify-end gap-3">
+                      <button
+                        type="button"
+                        onClick={() => setActiveTodoProvider(null)}
+                        className="rounded-lg px-4 py-2 hover:bg-[#3B444D]"
+                      >
+                        Cancel
+                      </button>
+                      {activeTodoProvider === "mobile" ? (
+                        <button
+                          type="button"
+                          onClick={() => setActiveTodoProvider(null)}
+                          className="rounded-lg bg-[#3B444D] px-5 py-2 font-semibold text-[#D5D6DA] hover:bg-[#4C5663]"
+                        >
+                          Done
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={
+                            !activeIntegration ||
+                            connectIntegrationMutation.isPending ||
+                            disconnectIntegrationMutation.isPending
+                          }
+                          onClick={async () => {
+                            if (!activeIntegration) return;
+                            await toggleIntegrationConnection(activeIntegration);
+                          }}
+                          className="rounded-lg bg-[#579DFF] px-5 py-2 font-semibold text-black hover:bg-[#85B8FF] disabled:cursor-not-allowed disabled:bg-[#3B444D] disabled:text-[#AEB0B6]"
+                        >
+                          {activeIntegration?.isConnected
+                            ? "Disconnect"
+                            : "Connect"}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )
+          )}
+
           {showCover && (
 
             <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-[999]">
@@ -5283,8 +9339,8 @@ export default function HomePage({
 
                     <div
                       key={cover}
-                      onClick={() => {
-                        void updateCardCover(cover);
+                      onClick={async () => {
+                        await updateCardCover(cover);
                       }}
                       className="
               h-20
@@ -5294,7 +9350,7 @@ export default function HomePage({
               transition
             "
                       style={{
-                        background: cover,
+                        backgroundColor: cover,
                       }}
                     />
 

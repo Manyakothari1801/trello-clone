@@ -7,7 +7,7 @@ export default function BoardClientWrapper({
   initialBoardTitle,
   boardId,
 }: {
-  initialBoardData: any;
+  initialBoardData?: import("./HomePage").Column[];
   initialBoardTitle?: string;
   boardId?: string;
 }) {
@@ -18,10 +18,10 @@ export default function BoardClientWrapper({
     console.log(
       "[BoardClientWrapper] initialBoardData:",
       Array.isArray(initialBoardData)
-        ? initialBoardData.map((l: any) => ({ id: l.id, title: l.title, cards: (l.cards || []).map((c: any) => ({ id: c.id, title: c.title })) }))
+        ? initialBoardData.map((l) => ({ id: l.id, title: l.title, cards: (l.cards || []).map((c) => ({ id: c.id, title: c.title })) }))
         : initialBoardData
     );
-  } catch (err) {
+  } catch (err: unknown) {
     console.error("[BoardClientWrapper] failed to log initial props:", err);
   }
 

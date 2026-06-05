@@ -1,8 +1,10 @@
+import { currentUser } from "@clerk/nextjs/server";
 import { redirect } from "next/navigation";
 
+import { migrateLegacyBoardsToUser } from "~/server/boards/legacyMigration";
 import { prisma } from "~/server/db/prisma";
+import { ensurePrismaUserForClerk } from "~/server/users/clerkUser";
 
-const demoOwnerId = "user_1";
 const demoBoardId = "localhost-demo-board";
 
 const defaultLists = [
@@ -10,6 +12,8 @@ const defaultLists = [
   { title: "This Week", position: 2 },
   { title: "Later", position: 3 },
 ];
+
+type ClerkUser = NonNullable<Awaited<ReturnType<typeof currentUser>>>;
 
 const hasVisibleList = (board: {
   lists: Array<{
@@ -21,23 +25,35 @@ const hasVisibleList = (board: {
     (list) => list.title.toLowerCase() !== "inbox"
   );
 
-async function ensureDemoOwner() {
-  return prisma.user.upsert({
-    where: { id: demoOwnerId },
-    update: {
-      email: "test@test.com",
-      name: "Manya",
-    },
-    create: {
-      id: demoOwnerId,
-      email: "test@test.com",
-      name: "Manya",
-    },
+const getPrimaryEmail = (user: ClerkUser) => {
+  const primaryEmail =
+    user.emailAddresses.find(
+      (email) => email.id === user.primaryEmailAddressId
+    ) ?? user.emailAddresses[0];
+
+  return primaryEmail?.emailAddress ?? `${user.id}@clerk.local`;
+};
+
+const getDisplayName = (user: ClerkUser) => {
+  const fullName = [user.firstName, user.lastName]
+    .filter(Boolean)
+    .join(" ")
+    .trim();
+
+  return fullName || user.username || null;
+};
+
+async function ensurePrismaUser(user: ClerkUser) {
+  return ensurePrismaUserForClerk({
+    id: user.id,
+    email: getPrimaryEmail(user),
+    name: getDisplayName(user),
+    imageUrl: user.imageUrl,
   });
 }
 
-async function ensureDemoBoard() {
-  const owner = await ensureDemoOwner();
+async function ensureDemoBoard(user: ClerkUser) {
+  const owner = await ensurePrismaUser(user);
 
   let board = await prisma.board.findUnique({
     where: { id: demoBoardId },
@@ -78,6 +94,26 @@ async function ensureDemoBoard() {
         },
       },
     });
+  } else {
+    await prisma.board.update({
+      where: { id: board.id },
+      data: { ownerId: owner.id },
+    });
+
+    await prisma.boardMember.upsert({
+      where: {
+        boardId_userId: {
+          boardId: board.id,
+          userId: owner.id,
+        },
+      },
+      update: { role: "admin" },
+      create: {
+        boardId: board.id,
+        userId: owner.id,
+        role: "admin",
+      },
+    });
   }
 
   const existingTitles = new Set(board.lists.map((list) => list.title));
@@ -94,26 +130,25 @@ async function ensureDemoBoard() {
     }
   }
 
-  const refreshedBoard = await prisma.board.findUniqueOrThrow({
-    where: { id: board.id },
-    include: {
-      lists: {
-        orderBy: { position: "asc" },
-        include: {
-          cards: {
-            where: { isArchived: false },
-            orderBy: { position: "asc" },
-          },
-        },
-      },
-    },
-  });
-
   return board.id;
 }
 
 export default async function Page() {
+  const user = await currentUser();
+
+  if (!user) {
+    redirect("/sign-in");
+  }
+
+  const prismaUser = await ensurePrismaUser(user);
+  await migrateLegacyBoardsToUser(prismaUser.id);
+
   const boards = await prisma.board.findMany({
+    where: {
+      members: {
+        some: { userId: user.id },
+      },
+    },
     orderBy: [{ isStarred: "desc" }, { createdAt: "desc" }],
     include: {
       lists: {
@@ -128,7 +163,7 @@ export default async function Page() {
   });
 
   const populatedBoard = boards.find(hasVisibleList);
-  const boardId = populatedBoard?.id ?? (await ensureDemoBoard());
+  const boardId = populatedBoard?.id ?? (await ensureDemoBoard(user));
 
   redirect(`/board/${boardId}`);
 }

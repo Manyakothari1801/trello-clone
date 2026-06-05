@@ -11,7 +11,11 @@ model User {
   id            String        @id
   email         String        @unique
   name          String?
+  username      String?       @unique
+  bio           String?
   imageUrl      String?
+  isDeleted     Boolean       @default(false)
+  deletedAt     DateTime?
   createdAt     DateTime      @default(now())
   memberships   BoardMember[] @relation("UserBoardMemberships")
   ownedBoards   Board[]       @relation("BoardOwner")
@@ -19,6 +23,8 @@ model User {
   comments      Comment[]
   notifications Notification[]
   integrations  Integration[]
+  workspaceMemberships WorkspaceMember[] @relation("UserWorkspaceMemberships")
+  ownedWorkspaces      Workspace[]       @relation("WorkspaceOwner")
 
   @@map("users")
 }
@@ -26,6 +32,7 @@ model User {
 model Board {
   id        String        @id @default(cuid())
   ownerId   String
+  workspaceId String?
   title     String
   isStarred Boolean       @default(false)
   createdAt DateTime      @default(now())
@@ -33,9 +40,53 @@ model Board {
   owner     User          @relation("BoardOwner", fields: [ownerId], references: [id])
   labels    Label[]
   lists     List[]
+  workspace Workspace?     @relation(fields: [workspaceId], references: [id], onDelete: SetNull)
+  inviteLinks BoardInviteLink[]
 
   @@index([ownerId])
+  @@index([workspaceId])
   @@map("boards")
+}
+
+model BoardInviteLink {
+  id        String   @id @default(cuid())
+  boardId   String
+  token     String   @unique
+  role      String   @default("member")
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  revokedAt DateTime?
+  board     Board    @relation(fields: [boardId], references: [id], onDelete: Cascade)
+
+  @@index([boardId])
+  @@index([token])
+  @@map("board_invite_links")
+}
+
+model Workspace {
+  id          String            @id @default(cuid())
+  ownerId     String
+  name        String
+  type        String
+  description String?
+  createdAt   DateTime          @default(now())
+  owner       User              @relation("WorkspaceOwner", fields: [ownerId], references: [id])
+  members     WorkspaceMember[] @relation("WorkspaceMembers")
+  boards      Board[]
+
+  @@index([ownerId])
+  @@map("workspaces")
+}
+
+model WorkspaceMember {
+  workspaceId String
+  userId      String
+  role        Role
+  workspace   Workspace @relation("WorkspaceMembers", fields: [workspaceId], references: [id], onDelete: Cascade)
+  user        User      @relation("UserWorkspaceMemberships", fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([workspaceId, userId])
+  @@map("workspace_members")
 }
 
 model BoardMember {

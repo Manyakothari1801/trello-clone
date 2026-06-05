@@ -1,7 +1,16 @@
 import { TRPCError } from "@trpc/server";
+import { randomBytes } from "crypto";
 import { z } from "zod";
 
-import { createTRPCRouter, publicProcedure } from "~/server/api/trpc";
+import {
+  createTRPCRouter,
+  protectedProcedure,
+  requireBoardMember,
+} from "~/server/api/trpc";
+
+const inviteRoleSchema = z.enum(["admin", "member", "observer"]);
+
+const createInviteToken = () => randomBytes(24).toString("base64url");
 
 const mapBoard = (board: {
   id: string;
@@ -45,6 +54,7 @@ const mapCard = (card: {
   description: string | null;
   coverColor: string | null;
   isArchived: boolean;
+  createdAt: Date;
   assigneeId: string | null;
   assignee: {
     id: string;
@@ -65,6 +75,7 @@ const mapCard = (card: {
   description: card.description ?? undefined,
   coverColor: card.coverColor ?? undefined,
   isArchived: card.isArchived,
+  createdAt: card.createdAt.toISOString(),
   assigneeId: card.assigneeId ?? undefined,
   assignee: card.assignee
     ? {
@@ -116,6 +127,7 @@ const mapBoardDetails = (board: {
       description: string | null;
       coverColor: string | null;
       isArchived: boolean;
+      createdAt: Date;
       assigneeId: string | null;
       assignee: {
         id: string;
@@ -158,26 +170,38 @@ const mapBoardDetails = (board: {
 });
 
 export const boardsRouter = createTRPCRouter({
-  list: publicProcedure.query(async ({ ctx }) => {
+  list: protectedProcedure.query(async ({ ctx }) => {
     const boards = await ctx.prisma.board.findMany({
+      where: {
+        members: {
+          some: { userId: ctx.userId },
+        },
+      },
       orderBy: [{ isStarred: "desc" }, { createdAt: "desc" }],
     });
 
     return boards.map(mapBoard);
   }),
 
-  starredBoards: publicProcedure.query(async ({ ctx }) => {
+  starredBoards: protectedProcedure.query(async ({ ctx }) => {
     const boards = await ctx.prisma.board.findMany({
-      where: { isStarred: true },
+      where: {
+        isStarred: true,
+        members: {
+          some: { userId: ctx.userId },
+        },
+      },
       orderBy: { createdAt: "desc" },
     });
 
     return boards.map(mapBoard);
   }),
 
-  getById: publicProcedure
+  getById: protectedProcedure
     .input(z.object({ id: z.string().min(1) }))
     .query(async ({ ctx, input }) => {
+      await requireBoardMember(ctx, input.id);
+
       const board = await ctx.prisma.board.findUnique({
         where: { id: input.id },
         include: {
@@ -211,21 +235,51 @@ export const boardsRouter = createTRPCRouter({
       return mapBoardDetails(board);
     }),
 
-  create: publicProcedure
+  create: protectedProcedure
     .input(
       z.object({
         title: z.string().trim().min(1),
         ownerId: z.string().trim().min(1),
+        workspaceId: z.string().trim().min(1).optional(),
       })
     )
     .mutation(async ({ ctx, input }) => {
+      if (input.workspaceId) {
+        const membership = await ctx.prisma.workspaceMember.findUnique({
+          where: {
+            workspaceId_userId: {
+              workspaceId: input.workspaceId,
+              userId: ctx.userId,
+            },
+          },
+          select: { workspaceId: true },
+        });
+
+        if (!membership) {
+          throw new TRPCError({
+            code: "FORBIDDEN",
+            message: "You are not a member of this workspace.",
+          });
+        }
+      }
+
+      await ctx.prisma.user.upsert({
+        where: { id: ctx.userId },
+        update: {},
+        create: {
+          id: ctx.userId,
+          email: `${ctx.userId}@clerk.local`,
+        },
+      });
+
       const board = await ctx.prisma.board.create({
         data: {
           title: input.title,
-          ownerId: input.ownerId,
+          ownerId: ctx.userId,
+          workspaceId: input.workspaceId,
           members: {
             create: {
-              userId: input.ownerId,
+              userId: ctx.userId,
               role: "admin",
             },
           },
@@ -254,7 +308,7 @@ export const boardsRouter = createTRPCRouter({
       };
     }),
 
-  rename: publicProcedure
+  rename: protectedProcedure
     .input(
       z.object({
         id: z.string().min(1),
@@ -262,6 +316,8 @@ export const boardsRouter = createTRPCRouter({
       })
     )
     .mutation(async ({ ctx, input }) => {
+      await requireBoardMember(ctx, input.id);
+
       const board = await ctx.prisma.board.update({
         where: { id: input.id },
         data: { title: input.title },
@@ -270,9 +326,11 @@ export const boardsRouter = createTRPCRouter({
       return mapBoard(board);
     }),
 
-  toggleStar: publicProcedure
+  toggleStar: protectedProcedure
     .input(z.object({ id: z.string().min(1) }))
     .mutation(async ({ ctx, input }) => {
+      await requireBoardMember(ctx, input.id);
+
       const currentBoard = await ctx.prisma.board.findUnique({
         where: { id: input.id },
         select: { isStarred: true },
@@ -293,9 +351,11 @@ export const boardsRouter = createTRPCRouter({
       return mapBoard(board);
     }),
 
-  delete: publicProcedure
+  delete: protectedProcedure
     .input(z.object({ id: z.string().min(1) }))
     .mutation(async ({ ctx, input }) => {
+      await requireBoardMember(ctx, input.id);
+
       const board = await ctx.prisma.board.delete({
         where: { id: input.id },
       });
@@ -306,9 +366,11 @@ export const boardsRouter = createTRPCRouter({
       };
     }),
 
-  getMembers: publicProcedure
+  getMembers: protectedProcedure
     .input(z.object({ id: z.string().min(1) }))
     .query(async ({ ctx, input }) => {
+      await requireBoardMember(ctx, input.id);
+
       const members = await ctx.prisma.boardMember.findMany({
         where: { boardId: input.id },
         orderBy: { role: "asc" },
@@ -318,7 +380,7 @@ export const boardsRouter = createTRPCRouter({
       return members.map(mapBoardMember);
     }),
 
-  addMember: publicProcedure
+  addMember: protectedProcedure
     .input(
       z.object({
         id: z.string().min(1),
@@ -328,6 +390,8 @@ export const boardsRouter = createTRPCRouter({
       })
     )
     .mutation(async ({ ctx, input }) => {
+      await requireBoardMember(ctx, input.id);
+
       if (!input.userId && !input.name) {
         throw new TRPCError({
           code: "BAD_REQUEST",
@@ -410,7 +474,7 @@ export const boardsRouter = createTRPCRouter({
       return mapBoardMember(member);
     }),
 
-  removeMember: publicProcedure
+  removeMember: protectedProcedure
     .input(
       z.object({
         id: z.string().min(1),
@@ -418,6 +482,8 @@ export const boardsRouter = createTRPCRouter({
       })
     )
     .mutation(async ({ ctx, input }) => {
+      await requireBoardMember(ctx, input.id);
+
       const deletedMember = await ctx.prisma.boardMember.delete({
         where: {
           boardId_userId: {
@@ -434,9 +500,108 @@ export const boardsRouter = createTRPCRouter({
       };
     }),
 
-  getInbox: publicProcedure
+  createInviteLink: protectedProcedure
+    .input(
+      z.object({
+        id: z.string().min(1),
+        role: inviteRoleSchema.default("member"),
+      })
+    )
+    .mutation(async ({ ctx, input }) => {
+      console.log("[board-invite:create] request", {
+        boardId: input.id,
+        role: input.role,
+        userId: ctx.userId,
+      });
+
+      await requireBoardMember(ctx, input.id);
+
+      const board = await ctx.prisma.board.findUnique({
+        where: { id: input.id },
+        select: { id: true, title: true },
+      });
+
+      console.log("[board-invite:create] board lookup", {
+        boardId: input.id,
+        found: Boolean(board),
+      });
+
+      if (!board) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Board not found",
+        });
+      }
+
+      await ctx.prisma.boardInviteLink.updateMany({
+        where: { boardId: input.id, isActive: true },
+        data: { isActive: false, revokedAt: new Date() },
+      });
+
+      const inviteLink = await ctx.prisma.boardInviteLink.create({
+        data: {
+          boardId: input.id,
+          token: createInviteToken(),
+          role: input.role,
+        },
+      });
+
+      console.log("[board-invite:create] created", {
+        boardId: input.id,
+        inviteLinkId: inviteLink.id,
+        role: inviteLink.role,
+      });
+
+      return {
+        token: inviteLink.token,
+        role: inviteLink.role,
+      };
+    }),
+
+  revokeInviteLink: protectedProcedure
+    .input(
+      z.object({
+        id: z.string().min(1),
+        token: z.string().min(1),
+      })
+    )
+    .mutation(async ({ ctx, input }) => {
+      console.log("[board-invite:revoke] request", {
+        boardId: input.id,
+        token: input.token,
+        userId: ctx.userId,
+      });
+
+      await requireBoardMember(ctx, input.id);
+
+      const result = await ctx.prisma.boardInviteLink.updateMany({
+        where: {
+          boardId: input.id,
+          token: input.token,
+          isActive: true,
+        },
+        data: {
+          isActive: false,
+          revokedAt: new Date(),
+        },
+      });
+
+      console.log("[board-invite:revoke] result", {
+        boardId: input.id,
+        updatedCount: result.count,
+      });
+
+      return {
+        success: true,
+        revokedCount: result.count,
+      };
+    }),
+
+  getInbox: protectedProcedure
     .input(z.object({ id: z.string().min(1) }))
     .query(async ({ ctx, input }) => {
+      await requireBoardMember(ctx, input.id);
+
       let inbox = await ctx.prisma.list.findFirst({
         where: { boardId: input.id, title: "Inbox" },
       });
@@ -460,6 +625,37 @@ export const boardsRouter = createTRPCRouter({
       const cards = await ctx.prisma.card.findMany({
         where: { listId: inbox.id, isArchived: false },
         orderBy: { position: "asc" },
+        include: { label: true, assignee: true },
+      });
+
+      return {
+        id: inbox.id,
+        title: inbox.title,
+        cards: cards.map(mapCard),
+      };
+    }),
+
+  getArchivedInbox: protectedProcedure
+    .input(z.object({ id: z.string().min(1) }))
+    .query(async ({ ctx, input }) => {
+      await requireBoardMember(ctx, input.id);
+
+      const inbox = await ctx.prisma.list.findFirst({
+        where: { boardId: input.id, title: "Inbox" },
+        select: { id: true, title: true },
+      });
+
+      if (!inbox) {
+        return {
+          id: "",
+          title: "Inbox",
+          cards: [],
+        };
+      }
+
+      const cards = await ctx.prisma.card.findMany({
+        where: { listId: inbox.id, isArchived: true },
+        orderBy: { createdAt: "desc" },
         include: { label: true, assignee: true },
       });
 
